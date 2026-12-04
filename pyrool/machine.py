@@ -32,10 +32,20 @@ class RoolMachine:
         """The machine summary."""
         return self.client.request_json(self.path)
 
+    def get_models(self) -> dict:
+        """The models a prompt on this machine may use."""
+        return self.client.request_json(f"{self.path}/models")
+
 
 class MachineAgents:
     def __init__(self, machine: RoolMachine):
         self.machine = machine
+
+    def conversations(self, agent_id: str) -> "Conversations":
+        """Conversation API for one agent (see pyrool.conversations)."""
+        from .conversations import Conversations  # late import avoids a cycle
+
+        return Conversations(self.machine, agent_id)
 
     @property
     def _base(self) -> str:

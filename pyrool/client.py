@@ -7,6 +7,7 @@ RoolProblem for error responses.
 
 from __future__ import annotations
 
+import io
 import json
 import random
 import time
@@ -34,6 +35,22 @@ def _local_timezone_name() -> str | None:
     except OSError:
         pass
     return None
+
+
+class _AllowedErrorResponse:
+    """Response-like wrapper for allowed error statuses (e.g. 404 on a
+    run-stream GET): exposes .status, .headers, line iteration, close()."""
+
+    def __init__(self, status, headers, payload: bytes):
+        self.status = status
+        self.headers = headers
+        self._payload = payload
+
+    def __iter__(self):
+        return iter(io.BytesIO(self._payload).readlines())
+
+    def close(self):
+        pass
 
 
 class RoolClient:
@@ -80,6 +97,82 @@ class RoolClient:
         return machine
 
     # -- transport ----------------------------------------------------------
+
+    def _headers(self, accept: str, body: dict | None = None) -> dict:
+        headers = {
+            "Accept": accept,
+            "X-Rool-SDK-Name": "pyrool",
+            "X-Rool-SDK-Version": __version__,
+        }
+        if self.app_name:
+            headers["X-Rool-App-Name"] = self.app_name
+        if self.app_version:
+            headers["X-Rool-App-Version"] = self.app_version
+        timezone = _local_timezone_name()
+        if timezone:
+            headers["X-Timezone"] = timezone
+        tokens = self.get_tokens() if self.get_tokens else None
+        if tokens and tokens.get("accessToken"):
+            headers["Authorization"] = f"Bearer {tokens['accessToken']}"
+            if tokens.get("roolToken"):
+                headers["X-Rool-Token"] = tokens["roolToken"]
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        return headers
+
+    def stream_request(self, path: str, accept: str,
+                       timeout: float = 60.0, allow: tuple = ()):
+        """Live streaming GET (for NDJSON run-event streams). Returns the
+        open urllib response; the caller must close it. Statuses listed in
+        `allow` are returned to the caller instead of raising. The socket
+        timeout applies to each read, which acts as a stall timeout. Raises
+        RoolProblem for other non-2xx responses."""
+        tokens = self.get_tokens() if self.get_tokens else None
+        headers = self._headers(accept)
+        url = f"{self.api_url}{path}"
+        for retry in range(ROUTE_CHANGE_MAX_RETRIES + 1):
+            request = urllib.request.Request(url, headers=headers, method="GET")
+            try:
+                response = urllib.request.urlopen(request, timeout=timeout)
+                status, response_headers = response.status, response.headers
+            except urllib.error.HTTPError as error:
+                status, response_headers = error.code, error.headers
+                payload = error.read()
+                error.close()
+            else:
+                payload = None
+
+            route_changed = (
+                status == 421
+                and response_headers.get(MACHINE_ROUTE_CHANGED_HEADER) == "1"
+            )
+            if not route_changed or retry >= ROUTE_CHANGE_MAX_RETRIES:
+                if (status < 200 or status >= 300) and status not in allow:
+                    if payload is None:
+                        payload = response.read()
+                        response.close()
+                    throw_problem(payload, status)
+                if payload is not None:
+                    # allowed error status: wrap so the caller still gets
+                    # .status, line iteration and close()
+                    return _AllowedErrorResponse(status, response_headers,
+                                                 payload)
+                return response
+            if payload is not None:
+                pass
+            else:
+                response.close()
+            delay = self._route_change_retry_delay(retry)
+            if delay:
+                time.sleep(delay)
+        raise RuntimeError("unreachable")
+
+    def _route_change_retry_delay(self, retry: int) -> float:
+        return random.uniform(
+            ROUTE_CHANGE_RETRY_BASE_MS / 1000.0,
+            min(ROUTE_CHANGE_RETRY_BASE_MS * (2 ** retry),
+                ROUTE_CHANGE_RETRY_MAX_MS) / 1000.0,
+        )
 
     def request_json(self, path: str, method: str = "GET", body: dict | None = None):
         status, headers, payload = self.request(path, method, body)
