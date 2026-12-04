@@ -6,7 +6,9 @@ import json
 import os
 import tempfile
 import unittest
+import unittest.mock
 import urllib.parse
+from pathlib import Path
 
 import aiohttp
 
@@ -194,6 +196,45 @@ class TestLoginFlow(NodeAuthBase, unittest.IsolatedAsyncioTestCase):
         tokens = await auth.get_tokens()
         self.assertEqual(tokens["accessToken"], "access-123")
         self.assertEqual(tokens["roolToken"], "rool-123")
+
+    async def test_login_no_browser_fails_fast(self):
+        """webbrowser.open() returning False must abort login immediately
+        with instructions, not silently wait out the full 5-minute timeout."""
+        auth = self.make_auth(open_url=lambda url: False)
+        with self.assertRaises(pyrool.auth.NoBrowserError) as caught:
+            await asyncio.wait_for(auth.login("pyrool test"), 5)
+        message = str(caught.exception)
+        self.assertIn("No browser could be opened", message)
+        self.assertIn("PYROOL_CREDENTIALS", message)
+        self.assertIn(str(auth.credentials_path), message)
+
+    async def test_login_opener_returning_none_still_waits(self):
+        """Injected test openers may return None (not a bool); only an
+        explicit False means 'no browser'."""
+        auth = self.make_auth(open_url=lambda url: None)
+        task = asyncio.ensure_future(auth.login("pyrool test"))
+        await asyncio.sleep(0.2)
+        self.assertFalse(task.done(), "login aborted on a None opener return")
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    async def test_credentials_path_env_override(self):
+        """PYROOL_CREDENTIALS points NodeAuth at a transferred credentials
+        file (headless hosts)."""
+        override = Path(self.tmp.name) / "transferred-credentials.json"
+        with unittest.mock.patch.dict(
+                os.environ, {"PYROOL_CREDENTIALS": str(override)}):
+            auth = NodeAuth({"auth_url": "https://rool.dev/auth"})
+            self.assertEqual(auth.credentials_path, override)
+        # an explicit config path still wins over the env var
+        with unittest.mock.patch.dict(
+                os.environ, {"PYROOL_CREDENTIALS": str(override)}):
+            auth = NodeAuth({"auth_url": "https://rool.dev/auth",
+                             "credentials_path": self.creds})
+            self.assertEqual(auth.credentials_path, Path(self.creds))
 
     async def test_login_state_mismatch_rejected(self):
         captured = {}

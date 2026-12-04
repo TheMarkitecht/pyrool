@@ -104,6 +104,14 @@ otherwise the first machine in the list is used. `PYROOL_LIVE_AGENT`
 (optional) picks the agent the conversations live test prompts; it
 defaults to `rool`.
 
+**Headless hosts** (no browser, e.g. a server over SSH): `login()`
+aborts immediately with `NoBrowserError` - the hosted sign-in callback
+lands on the host's own 127.0.0.1, which a browser on another machine
+cannot reach. Sign in on a browser-equipped host, then copy its
+`~/.config/rool/credentials-*.json` to the headless host (same default
+path), or set `PYROOL_CREDENTIALS=<path>` to point at the transferred
+file. The sign-in URL is printed to stderr either way.
+
 Drive/structured live tests need, in addition to `PYROOL_LIVE=1`:
 
 - `PYROOL_DRIVE_BASE` - drive endpoint (see below). MUST be the

@@ -20,6 +20,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import time
 import urllib.parse
 import webbrowser
@@ -56,6 +57,10 @@ CALLBACK_PAGE = """<!doctype html>
 </html>"""
 
 
+class NoBrowserError(RuntimeError):
+    """login() ran on a host with no browser to open (headless)."""
+
+
 class NodeAuthLoginRequiredError(Exception):
     """No usable credentials; call NodeAuth.login()."""
 
@@ -89,7 +94,13 @@ def resolve_credentials_path(
     profile: str | None = None,
     configured_path: str | None = None,
 ) -> Path:
-    """Same file name scheme as the Node SDK, so sessions can be shared."""
+    """Same file name scheme as the Node SDK, so sessions can be shared.
+
+    Priority: explicit config path, then the PYROOL_CREDENTIALS environment
+    variable (lets a headless host point at a credentials file transferred
+    from a browser-equipped host), then the default ~/.config/rool path.
+    """
+    configured_path = configured_path or os.environ.get("PYROOL_CREDENTIALS")
     if configured_path:
         if configured_path == "~":
             return Path.home()
@@ -172,7 +183,19 @@ class NodeAuth:
                 + "?"
                 + urllib.parse.urlencode(query)
             )
-            self._open_url(login_url)
+            print(f"Sign-in URL: {login_url}", file=sys.stderr)
+            opened = self._open_url(login_url)
+            if opened is False:
+                raise NoBrowserError(
+                    "No browser could be opened on this host, so hosted "
+                    "sign-in cannot complete here: the callback lands on this "
+                    "host's 127.0.0.1, which a browser on another machine "
+                    "cannot reach (unless you tunnel the port). Sign in on a "
+                    "browser-equipped host instead, then copy that host's "
+                    f"~/.config/rool/credentials-*.json to "
+                    f"{self.credentials_path} here (or point the "
+                    "PYROOL_CREDENTIALS environment variable at it)."
+                )
             credentials = await server.wait()
             self._write_credentials(credentials)
         finally:
