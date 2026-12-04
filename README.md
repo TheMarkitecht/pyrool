@@ -115,7 +115,23 @@ file. The sign-in URL is printed to stderr either way.
 Drive/structured live tests need, in addition to `PYROOL_LIVE=1`:
 
 - `PYROOL_DRIVE_CREDENTIAL` - `user:password` (basic) or bearer token.
-  Create it in machine settings → File Access.
+  To create one:
+
+  1. Open the Rool app and select the target machine (the machine the
+     tests are pinned to via `PYROOL_TEST_MACHINE` - the credential is
+     scoped to that one machine).
+  2. You must be an **editor** of the machine to create or use
+     credentials.
+  3. Machine settings → **File Access** → **Create new**. Name the
+     credential (e.g. `pyrool-tests`); the username and password/token
+     are shown once at creation - copy them immediately.
+  4. Set `PYROOL_DRIVE_CREDENTIAL='<user>:<password>'` (basic) or the
+     token alone with `PYROOL_DRIVE_AUTH_MODE=token` (preferred: a
+     token is revocable and not your password).
+  5. Deleting the credential in File Access revokes it at any time.
+
+  Note both credentials authenticate only the drive/DAV endpoints; they
+  are separate from the OAuth sign-in the API tests use.
 - `PYROOL_DRIVE_AUTH_MODE` - `basic` (default) or `token`
 - `PYROOL_DRIVE_BASE` - *optional* drive endpoint override. When absent,
   it is derived from the pinned machine id as
