@@ -26,6 +26,9 @@ no third-party dependencies.
   commands on a machine, framed streaming output (port of `exec.js`).
 - `Machine.search()` / `Machine.search_all()` - machine-wide search
   over conversations, files and objects (port of `search.js`).
+- `pyrool/email_access.py` - user-level allowlist of external senders
+  for the machines' email addresses (port of `email-access.js`): list /
+  request_confirmation / remove. No watch() (needs the events API).
 - `pyrool/problem.py` - `RoolProblem` (port of `problem.js`).
 
 ## Tests

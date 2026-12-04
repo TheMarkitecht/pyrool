@@ -12,6 +12,8 @@ without Node. Covers only what the porting projects need so far:
 - files: WebDAV drive API (ported from mcp-cowork; see files.py docstring)
 - structured: /space collections & objects over the drive API (ported
   from structured.js; see structured.py docstring)
+- email_access: user-level allowlist of external senders for the
+  machines' email addresses (port of email-access.js)
 - conversations: agent conversation API - create/list/prompt/follow/cancel
   (ported from the SDK agents.js; see conversations.py docstring)
 
@@ -29,6 +31,7 @@ from .auth import (
 from .problem import RoolProblem
 from . import conversations
 from . import files
+from . import email_access
 from . import structured
 from .client import RoolClient
 from .machine import MachineAgents, RoolMachine
@@ -44,6 +47,7 @@ __all__ = [
     "conversations",
     "files",
     "structured",
+    "email_access",
     "RoolProblem",
     "normalize_url",
     "resolve_auth_url",
