@@ -69,5 +69,71 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
         self.assertIn("rool", ids)
 
 
+@unittest.skipUnless(LIVE, "set PYROOL_LIVE=1 to run live API tests")
+class TestLiveWebdavCredentials(unittest.IsolatedAsyncioTestCase):
+    """Self-service drive test: create a WebDAV credential through the
+    API, exercise the machine-scoped DAV endpoint with it, then revoke
+    it. Needs no PYROOL_DRIVE_* setup - only PYROOL_LIVE=1 and a sign-in
+    with machine.webdavCredentials.create (an editor/owner)."""
+
+    async def asyncSetUp(self):
+        auth = NodeAuth()
+        if not auth.is_authenticated():
+            print("\nNo Rool session; a browser window will open for sign-in...",
+                  flush=True)
+            await auth.login("pyrool live tests")
+        self.client = RoolClient(get_tokens=auth.get_tokens,
+                                 app_name="pyrool-tests")
+        machines = await self.client.list_machines()
+        rows = (machines.get("machines", machines)
+                if isinstance(machines, dict) else machines)
+        machine_id = os.environ.get("PYROOL_TEST_MACHINE") or rows[0]["id"]
+        self.machine = self.client.machine(machine_id)
+        self.created = None
+
+    async def asyncTearDown(self):
+        if self.created:
+            try:
+                await self.machine.webdav_credentials_revoke(
+                    self.created["id"])
+            except Exception:
+                pass
+        await self.client.close()
+
+    async def test_create_roundtrip_revoke(self):
+        import time
+        from pyrool.files import DriveConfig, read_file, write_file
+
+        listed = await self.machine.webdav_credentials_list()
+        self.assertIsInstance(listed, list)
+        for entry in listed:
+            self.assertNotIn("password", entry,
+                             "listings must never carry secrets")
+
+        self.created = await self.machine.webdav_credentials_create(
+            f"pyrool-live-{int(time.time())}")
+        for key in ("id", "username", "url", "password"):
+            self.assertTrue(self.created.get(key), f"missing {key}")
+
+        cfg = DriveConfig(api_base=self.created["url"],
+                          credential=(f"{self.created['username']}:"
+                                      f"{self.created['password']}"),
+                          auth_mode="basic")
+        try:
+            rel = f"pyrool-cred-test/{int(time.time())}.txt"
+            payload = b"webdav credentials work"
+            await write_file(cfg, rel, payload)
+            self.assertEqual(await read_file(cfg, rel), payload)
+        finally:
+            await cfg.aclose()
+
+        await self.machine.webdav_credentials_revoke(self.created["id"])
+        revoked_id = self.created["id"]
+        self.created = None
+        names = [c["id"] for c in
+                 await self.machine.webdav_credentials_list()]
+        self.assertNotIn(revoked_id, names)
+
+
 if __name__ == "__main__":
     unittest.main()

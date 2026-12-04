@@ -111,6 +111,37 @@ class RoolMachine:
         providers_changed event (see pyrool.events)."""
         return await self.client.request_json(f"{self.path}/models")
 
+    async def webdav_credentials_list(self) -> list[dict]:
+        """List this machine's WebDAV credentials
+        (machine.webdavCredentials.read). Each entry is
+        {"id", "userId", "name", "url", "username", "createdAt",
+        "lastUsedAt"}; secrets are never included here."""
+        data = await self.client.request_json(f"{self.path}/webdav-credentials")
+        return data.get("credentials", [])
+
+    async def webdav_credentials_create(self, name: str) -> dict:
+        """Create a WebDAV credential (machine.webdavCredentials.create)
+        and return it WITH its secret:
+        {"id", "userId", "name", "url", "username", "createdAt",
+        "lastUsedAt", "password"}.
+
+        The password is returned only by this one response - the server
+        never shows it again (the TS SDK notes: the caller alone
+        receives the secret). Persist it immediately if needed; list()
+        and watch listeners see only the metadata."""
+        return await self.client.request_json(
+            f"{self.path}/webdav-credentials", method="POST",
+            body={"name": name})
+
+    async def webdav_credentials_revoke(self, credential_id: str) -> None:
+        """Revoke one credential by id (machine.webdavCredentials.manageAll
+        or revokeOwn)."""
+        _validate_id(credential_id, "credentialId")
+        await self.client.request_json(
+            f"{self.path}/webdav-credentials/"
+            f"{urllib.parse.quote(credential_id, safe='')}",
+            method="DELETE")
+
 
 class MachineAgents:
     def __init__(self, machine: RoolMachine):
