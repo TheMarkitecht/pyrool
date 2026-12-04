@@ -95,17 +95,46 @@ python3 -m unittest discover -s tests -v          # offline suite (no network)
 PYROOL_LIVE=1 python3 -m unittest discover -s tests -v     # includes live API tests
 ```
 
-Live tests sign in through the browser on first use and call the real API
-(get session, list machines, read one machine, list its agents). Set
-`PYROOL_TEST_MACHINE=<id>` to pin the machine they exercise; otherwise the
-first machine in the list is used.
+Live tests sign in through the browser on first use (credential file
+shared with Node SDK tools at `~/.config/rool/`) and call the real API:
+get session, list machines, read one machine, list its agents,
+conversations roundtrip, `exec` (`echo`, `false`), search, email-access,
+acl. Set `PYROOL_TEST_MACHINE=<id>` to pin the machine they exercise;
+otherwise the first machine in the list is used. `PYROOL_LIVE_AGENT`
+(optional) picks the agent the conversations live test prompts; it
+defaults to `rool`.
 
 Drive/structured live tests need, in addition to `PYROOL_LIVE=1`:
 
-- `PYROOL_DRIVE_BASE` - drive endpoint (see below)
-- `PYROOL_DRIVE_CREDENTIAL` - `user:password` (basic) or bearer token
+- `PYROOL_DRIVE_BASE` - drive endpoint (see below). MUST be the
+  machine-scoped endpoint `https://api.rool.app/v2/machines/<id>/dav/`:
+  the `/space` tests and the watcher's sync-collection REPORT only work
+  there, not on `*.files.rool.cloud`.
+- `PYROOL_DRIVE_CREDENTIAL` - `user:password` (basic) or bearer token.
+  Create it in machine settings → File Access.
 - `PYROOL_DRIVE_AUTH_MODE` - `basic` (default) or `token`
-- `PYROOL_LIVE_MACHINE` - machine id, for the structured tests
+- `PYROOL_LIVE_MACHINE` - machine id, for the structured tests and the
+  watcher's initial-sync test (falls back to `PYROOL_TEST_MACHINE`)
+
+One command line for the whole live suite against one machine:
+
+```bash
+PYROOL_LIVE=1 PYROOL_TEST_MACHINE=machineid PYROOL_LIVE_MACHINE=machineid \
+PYROOL_DRIVE_BASE=https://api.rool.app/v2/machines/machineid/dav/ \
+PYROOL_DRIVE_CREDENTIAL='<user>:<password>' PYROOL_DRIVE_AUTH_MODE=basic \
+python3 -m unittest discover -s tests -v
+```
+
+(`PYROOL_LIVE_AGENT=<id>` may be added to pin the agent used by the
+conversations live test; it defaults to `rool`. The first run must be
+interactive — it opens a browser for sign-in.)
+
+**Side effects to expect.** The live suite is not read-only: the drive
+and structured roundtrips create and delete demo objects
+(`/rool-drive/...` and `/space/notes/...`), the exec tests run real
+shell commands on the VM, and the conversations test prompts the
+selected agent. Don't point it at a machine where a demo-object
+collision matters.
 
 ## Endpoints (important)
 
