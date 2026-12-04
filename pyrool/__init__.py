@@ -21,16 +21,20 @@ without Node. Covers only what the porting projects need so far:
   from structured.js; see structured.py docstring)
 - email_access: user-level allowlist of external senders for the
   machines' email addresses (port of email-access.js), incl. watch()
+- acl: AclClient.get() - the signed-in user's capability matrix
+  (GET /v2/acl); read-only pre-checks, not sharing
 - events: long-polling event subscription (port of events.js),
   at client.events.subscribe(listener)
 
 This package is asyncio-native: every network method is a coroutine
 (aiohttp transport); there are no threads. See README.md for usage.
 
-Not ported (yet): watchers, sharing, account management, machine
-images, ACL. Extend along the same lines as needed.
+Not ported (yet): sharing, account management, machine sub-APIs
+(settings, checkpoints, members, webdav credentials, MCP), machine
+images hub, watched-value reactive cache. Extend as needed.
 """
 
+from .acl import AclClient
 from .auth import (
     NodeAuth,
     NodeAuthLoginRequiredError,

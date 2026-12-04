@@ -18,6 +18,8 @@ import random
 import urllib.parse
 from pathlib import Path
 
+from .acl import AclClient
+
 import aiohttp
 
 from .events import RoolEventPoller, POLL_TIMEOUT_SECONDS as EVENTS_POLL_TIMEOUT
@@ -62,6 +64,7 @@ class RoolClient:
         self._session: aiohttp.ClientSession | None = None
         self.events = RoolEventPoller(
             poll=self._events_poll, get_session=self.get_session)
+        self.acl = AclClient(self)
 
     async def __aenter__(self) -> "RoolClient":
         return self
