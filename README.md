@@ -122,9 +122,12 @@ Drive/structured live tests need, in addition to `PYROOL_LIVE=1`:
      scoped to that one machine).
   2. You must be an **editor** of the machine to create or use
      credentials.
-  3. Machine settings → **File Access** → **Create new**. Name the
-     credential (e.g. `pyrool-tests`); the username and password/token
-     are shown once at creation - copy them immediately.
+  3. Machine settings → **File Access** → **Create link**. (The
+     "invite" option there is different: it adds a person by email as
+     a machine member, not a file-access credential.) The created
+     link carries the generated username and password - typically as a
+     `https://<user>:<password>@<host>.files.rool.cloud/` URL, shown
+     once. Copy the `<user>` and `<password>` out of it.
   4. Set `PYROOL_DRIVE_CREDENTIAL='<user>:<password>'` (basic) or the
      token alone with `PYROOL_DRIVE_AUTH_MODE=token` (preferred: a
      token is revocable and not your password).
