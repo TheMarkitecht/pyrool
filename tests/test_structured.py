@@ -190,10 +190,14 @@ class TestMachinePathFromHref(unittest.TestCase):
         self.assertIsNone(machine_path_from_href("/v2/machines/m1/dav/", "m1"))
 
 
-@unittest.skipUnless(os.environ.get("PYROOL_LIVE") == "1",
-                     "live tests need PYROOL_LIVE=1 plus a machine-scoped "
-                     "drive credential (PYROOL_LIVE_MACHINE, "
-                     "PYROOL_DRIVE_BASE, PYROOL_DRIVE_CREDENTIAL)")
+@unittest.skipUnless(
+    os.environ.get("PYROOL_LIVE") == "1"
+    and os.environ.get("PYROOL_DRIVE_BASE")
+    and os.environ.get("PYROOL_DRIVE_CREDENTIAL")
+    and os.environ.get("PYROOL_LIVE_MACHINE"),
+    "live tests need PYROOL_LIVE=1 plus a machine-scoped "
+    "drive credential (PYROOL_LIVE_MACHINE, "
+    "PYROOL_DRIVE_BASE, PYROOL_DRIVE_CREDENTIAL)")
 class TestLive(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):

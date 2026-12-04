@@ -134,9 +134,12 @@ class TestEtag(unittest.TestCase):
             self.assertEqual(files.extract_etag(xml), want, xml[:30])
 
 
-@unittest.skipUnless(os.environ.get("PYROOL_LIVE") == "1",
-                     "live drive tests need PYROOL_LIVE=1 plus credentials "
-                     "(PYROOL_DRIVE_BASE, PYROOL_DRIVE_CREDENTIAL)")
+@unittest.skipUnless(
+    os.environ.get("PYROOL_LIVE") == "1"
+    and os.environ.get("PYROOL_DRIVE_BASE")
+    and os.environ.get("PYROOL_DRIVE_CREDENTIAL"),
+    "live drive tests need PYROOL_LIVE=1 plus credentials "
+    "(PYROOL_DRIVE_BASE, PYROOL_DRIVE_CREDENTIAL)")
 class TestLive(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.cfg = DriveConfig(
