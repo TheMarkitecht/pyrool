@@ -7,6 +7,12 @@ PROPFIND (list/stat), GET/PUT/DELETE/MOVE with If-Match / If-None-Match
 concurrency headers, and Rool's Rool-Create-Parents / Prefer:
 return=representation conventions.
 
+IMPORTANT — endpoint reachability: /space is NOT reachable through the
+external files endpoint (https://<host>.files.rool.cloud/, which serves
+/rool-drive only). Structured access requires the machine-scoped API
+path, https://api.rool.app/v2/machines/<id>/dav/, and a credential with
+access to it. Pass that machine id to the Structured constructor.
+
 Documented deviations from the TypeScript SDK:
 - get_multiple() reads files sequentially instead of using the SDK's
   read-multiple multipart endpoint.

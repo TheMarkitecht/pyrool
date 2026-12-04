@@ -12,7 +12,16 @@ no third-party dependencies.
 - `pyrool/client.py` - authenticated JSON requests to `https://api.rool.dev`
   (port of `client.js`: SDK/app headers, route-change retry, RoolProblem).
 - `pyrool/machine.py` - machine summaries and the agents API
-  (`machine.js` + `agents.js`): list / get / create / delete.
+  (`machine.js` + `agents.js`): list / get / create / delete, plus
+  `get_models`.
+- `pyrool/conversations.py` - the conversations API (the other half of
+  `agents.js`): create / list / rename conversations, turn history,
+  `prompt` and the NDJSON `follow` run stream, `cancel`, agent
+  instructions.
+- `pyrool/files.py` - WebDAV drive API (ported from the mcp-cowork
+  project; read / write / list / move / delete with ETag concurrency).
+- `pyrool/structured.py` - /space collections & objects over the drive
+  API (port of `structured.js`).
 - `pyrool/problem.py` - `RoolProblem` (port of `problem.js`).
 
 ## Tests
@@ -29,6 +38,22 @@ Live tests sign in through the browser on first use and call the real API
 `PYROOL_TEST_MACHINE=<id>` to pin the machine they exercise; otherwise the
 first machine in the list is used.
 
+Drive/structured live tests need, in addition to `PYROOL_LIVE=1`:
+
+- `PYROOL_DRIVE_BASE` - drive endpoint (see below)
+- `PYROOL_DRIVE_CREDENTIAL` - `user:password` (basic) or bearer token
+- `PYROOL_DRIVE_AUTH_MODE` - `basic` (default) or `token`
+- `PYROOL_LIVE_MACHINE` - machine id, for the structured tests
+
+## Endpoints (important)
+
+- `https://<host>.files.rool.cloud/` - the external files endpoint; its
+  root is `/rool-drive` ONLY.
+- `https://api.rool.app/v2/machines/<id>/dav/` - the machine-scoped
+  drive path; this is the only one that reaches `/space` as well as
+  `/rool-drive`. `pyrool.structured` requires this endpoint, and the
+  machine id must be passed to `Structured(...)`.
+
 ## Usage
 
 ```python
@@ -41,4 +66,11 @@ client = RoolClient(get_tokens=auth.get_tokens, app_name="My tool")
 
 machines = client.list_machines()["machines"]
 agent = client.machine(machines[0]["id"]).agents.create("my-agent", "You are ...")
+
+# structured (/space) needs the machine-scoped drive endpoint:
+from pyrool import Structured, DriveConfig
+s = Structured(DriveConfig(
+    api_base="https://api.rool.app/v2/machines/%s/dav/" % machines[0]["id"],
+    credential="user:password"), machine_id=machines[0]["id"])
+note = s.objects.create("/space/notes/demo.json", {"title": "demo"})
 ```

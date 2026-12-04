@@ -40,6 +40,8 @@ class DriveConfig:
     api_base is either the external files endpoint
     (https://<host>.files.rool.cloud/, whose root is /rool-drive) or the
     machine-scoped API path (https://api.rool.app/v2/machines/<id>/dav/
+    NOTE: only the machine-scoped path reaches /space; the external
+    endpoint serves /rool-drive only (see structured.py).
     rool-drive); the /rool-drive suffix is stripped into api_prefix.
     """
 
