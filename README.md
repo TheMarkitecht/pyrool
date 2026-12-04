@@ -26,17 +26,25 @@ are no threads anywhere in the package.
   instructions.
 - `pyrool/exec.py` + `Machine.exec()` / `Machine.exec_stream()` - run
   commands on a machine, framed streaming output (port of `exec.js`).
-- `pyrool/files.py` - WebDAV drive API (ported from the mcp-cowork
-  project; read / write / list / move / delete with ETag concurrency),
-  plus the drive watcher: `SyncedFiles(cfg, machine_id)` long-polls
-  sync-collection REPORTs (`Prefer: wait=30`), keeps a `SyncedFileTree`
-  in step, and emits `{reset, changed, deleted}` change sets to tree
+- `pyrool/files.py` - `machine.files`: the SDK's file APIs (faithful
+  port of `files.js` SyncedMachineFiles) over the OAuth client
+  transport against the machine-scoped DAV endpoint. read / read_multiple
+  (multipart REPORT) / write / delete / delete_multiple / stat / list /
+  create_directory / move / copy / options / get_storage_usage, plus the
+  watcher: `watch()` long-polls sync-collection REPORTs
+  (`Prefer: wait=30`), keeps `machine.files.tree` (a `SyncedFileTree`)
+  in step, and emits `{reset, changed, deleted}` change sets to
   subscribers; invalid tokens resync, errors back off 250ms to 5s (60s
-  for auth failures).
-- `pyrool/structured.py` - /space collections & objects over the drive
-  API (port of `structured.js`). Pass a watching `SyncedFiles` as
-  `Structured(..., sync=...)` and /space listings come from the tree,
-  like the SDK's `spaceEntries`.
+  for auth failures). `machine.unwatch()` stops it.
+- `pyrool/structured.py` - `machine.collections` / `machine.objects`:
+  /space collections & objects built on machine.files (faithful port of
+  `structured.js`, including `spaceEntries` - listings come from the
+  tree while watching - and the 413-splitting multipart reader).
+- `pyrool/dav.py` - NARROW retained module: generic DAV over a
+  dedicated WebDAV credential (`DriveConfig`, read/write, the legacy
+  `SyncedFiles` watcher), aimed at the EXTERNAL files host. Not the SDK
+  path; kept for tools that must use credential auth. See the
+  Endpoints section for the audience boundary.
 - `pyrool/email_access.py` - user-level allowlist of external senders
   for the machines' email addresses (port of `email-access.js`): list /
   request_confirmation / remove / watch (via the events poller).
@@ -67,9 +75,8 @@ The SDK ships 24 modules. Status of each in pyrool:
 | `machine.js` (partial) | `machine.py`, `exec.py` | `list`/`get`/`create`/`delete`, `search`, `get_models`, `exec`/`exec_stream`, and the `webdavCredentials` sub-API (`webdav_credentials_list`/`_create`/`_revoke`; the create secret is returned once, matching TS). The remaining sub-APIs (below) are NOT ported. |
 | `exec.js` | `exec.py` | framed stream, lost-output integrity check, `stdin`/`timeoutMs`/`asUserId`. |
 | `search.js` | `machine.search` / `search_all` | `search_all` is a pyrool convenience; TS exposes only the paged call. |
-| `files.js` (API half) | `files.py` | borrowed from mcp-cowork's Python port; ETag concurrency preserved. `files.watch()` itself is ported (next row). |
-| `files.js` (watcher half) | `files.py` (`SyncedFiles`, `SyncedFileTree`) | sync-collection REPORT long poll, token resume, 403 resync, backoff 250ms→5s (60s auth). `r:access` parsed only when present (external endpoint may omit it). |
-| `structured.js` | `structured.py` | collections/objects; `sync=` mirrors `spaceEntries`. `get_multiple` reads sequentially (no multipart read-multiple endpoint). |
+| `files.js` | `files.py` (`MachineFiles`, `SyncedFileTree`) | full port: read/read_multiple (multipart REPORT)/write/delete/delete_multiple/stat/list/create_directory/move/copy/options/get_storage_usage + watcher (sync-collection long poll, token resume, 403 resync, backoff 250ms→5s, 60s auth). Runs on the OAuth transport against `/v2/machines/<id>/dav/` like TS. `RoolFileError` → `FileError`; fetch Response → `(status, headers, body)`. |
+| `structured.js` | `structured.py` (`MachineStructured`) | `machine.collections` / `machine.objects` wired on machine.files exactly as machine.js does; `spaceEntries` tree cache; read-multiple batching with 413 halving; `get_multiple` dedupes. |
 | `email-access.js` | `email_access.py` | full, including `watch()`. |
 | `acl.js` | `acl.py` | `get()` only; `watch()` deliberately omitted (WatchedValue cache). |
 | `events.js` | `events.py` | long-poll loop as an asyncio task; threads instead of TS async. |
@@ -112,7 +119,11 @@ cannot reach. Sign in on a browser-equipped host, then copy its
 path), or set `PYROOL_CREDENTIALS=<path>` to point at the transferred
 file. The sign-in URL is printed to stderr either way.
 
-Drive/structured live tests need, in addition to `PYROOL_LIVE=1`:
+After the 2026-12-04 refactor the SDK-surface live tests (files,
+collections/objects, search fixtures) run on the OAuth session alone -
+no drive credential needed. The retained `dav.py` live tests (external
+host, legacy `SyncedFiles`) are the only ones that still use a
+credential; they need, in addition to `PYROOL_LIVE=1`:
 
 - `PYROOL_DRIVE_CREDENTIAL` - `user:password` (basic) or bearer token.
   To create one:
@@ -190,16 +201,17 @@ collision matters.
 
 - `https://<host>.files.rool.cloud/` - the external files endpoint; its
   root is `/rool-drive` ONLY.
-- `https://api.rool.app/v2/machines/<id>/dav/` - the machine-scoped
+- `https://api.rool.dev/v2/machines/<id>/dav/` - the machine-scoped
   drive path; this is the only one that reaches `/space` as well as
-  `/rool-drive`. `pyrool.structured` requires this endpoint, and the
-  machine id must be passed to `Structured(...)`.
+  `/rool-drive`. This is what `machine.files` /
+  `machine.collections` / `machine.objects` use, over the OAuth
+  session - no drive credential needed.
 
 ## Usage
 
 ```python
 import asyncio
-from pyrool import NodeAuth, RoolClient, Structured, DriveConfig
+from pyrool import NodeAuth, RoolClient
 
 
 async def main():
@@ -222,17 +234,17 @@ async def main():
         # run a command
         result = await machine.exec("uname -a")
 
-        # structured (/space) needs the machine-scoped drive endpoint:
-        s = Structured(DriveConfig(
-            api_base="https://api.rool.app/v2/machines/%s/dav/"
-                     % machines[0]["id"],
-            credential="user:password"),
-            machine_id=machines[0]["id"])
-        try:
-            note = await s.objects.create("/space/notes/demo.json",
-                                          {"title": "demo"})
-        finally:
-            await s.cfg.aclose()
+        # files + structured: the SDK path (OAuth, machine-scoped DAV)
+        await machine.files.write("/rool-drive/Notes/demo.txt", "hi",
+                                  {"create_parents": True})
+        await machine.collections.create(
+            "notes", {"fields": [{"name": "title",
+                                  "type": {"kind": "string"}}]})
+        await machine.objects.create("/space/notes/demo.json",
+                                     {"title": "demo"})
+        for entry in machine.files.tree.list("/space", recursive=True):
+            print(entry["path"])
+        machine.unwatch()   # if you started machine.files.watch()
 
 
 asyncio.run(main())

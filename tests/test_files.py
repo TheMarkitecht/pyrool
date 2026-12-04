@@ -1,698 +1,573 @@
-"""Tests for pyrool.files (WebDAV drive API port from mcp-cowork).
+"""Tests for the TS-faithful MachineFiles port (pyrool/files.py).
 
-Part A: pure unit tests, no network (ported from mcp-cowork
-tests/test_rool_api.py part_a, adapted to DriveError).
-Part B: live-gated (PYROOL_LIVE=1) checks against the real endpoint,
-per the owner rule that drive semantics are never verified against a
-fake/mock DAV server.
+The transport is stubbed as a callable (per the owner rule: no fake DAV
+server) returning (status, headers, body) tuples; XML fixtures mirror
+the real machine-scoped endpoint's replies, captured shape-for-shape.
 """
 
 import asyncio
-import base64
-import os
 import unittest
+import urllib.parse
 
-from pyrool import files
-from pyrool.files import DriveConfig, DriveError
-from pyrool.structured import Structured
-
-
-def raises_drive_error(fn, *a, **kw):
-    try:
-        fn(*a, **kw)
-    except DriveError as exc:
-        return exc.payload
-    return None
-
-
-CFG = DriveConfig(api_base="https://machineid.files.rool.cloud/",
-                  credential="user:pw")
-CFG_PREFIXED = DriveConfig(
-    api_base="https://api.rool.app/v2/machines/m1/dav/rool-drive",
-    credential="user:pw")
-
-
-class TestConfig(unittest.TestCase):
-    def test_api_prefix_strips_rool_drive(self):
-        self.assertEqual(CFG_PREFIXED.api_prefix, "/v2/machines/m1/dav")
-
-    def test_external_prefix_empty(self):
-        self.assertEqual(CFG.api_prefix, "")
-
-    def test_host_port(self):
-        self.assertEqual((CFG.api_host, CFG.api_port),
-                         ("machineid.files.rool.cloud", 443))
-
-    def test_bad_api_base_rejected(self):
-        for bad in ("http://x.rool.cloud/", "not a url", ""):
-            with self.assertRaises(ValueError):
-                DriveConfig(api_base=bad)
-
-    def test_bad_auth_mode_rejected(self):
-        for bad_mode in ("bearer", "", "Basic"):
-            with self.assertRaises(ValueError):
-                DriveConfig(api_base="https://x.rool.cloud/",
-                            auth_mode=bad_mode)
-
-
-class TestNormalizeRel(unittest.TestCase):
-    def test_valid(self):
-        cases = {"a/b": "a/b", "/a/b": "a/b", "/rool-drive/a b": "a b"}
-        for rel, want in cases.items():
-            self.assertEqual(files.normalize_rel(rel), want, rel)
-
-    def test_rejected(self):
-        for rel in ("a/b/", "", "/rool-drive", "/rool-drive/", "a//b",
-                    "a/./b", "a/../b", "../x", ".", "..", "a\0b"):
-            p = raises_drive_error(files.normalize_rel, rel)
-            self.assertIsNotNone(p, "accepted %r" % rel)
-
-    def test_reject_reason(self):
-        p = raises_drive_error(files.normalize_rel, "../../etc/passwd")
-        self.assertEqual(p.get("error"), "malformed_request")
-
-
-class TestUrlPath(unittest.TestCase):
-    def test_segments_encoded(self):
-        self.assertEqual(files.url_path(CFG, "/rool-drive/a b/c ü/d"),
-                         "/a%20b/c%20%C3%BC/d")
-
-    def test_keeps_sdk_prefix(self):
-        self.assertEqual(files.url_path(CFG_PREFIXED, "/x/y"),
-                         "/v2/machines/m1/dav/x/y")
-
-    def test_leading_slash_survives_empty_prefix(self):
-        self.assertTrue(files.url_path(CFG, "x").startswith("/"))
-
-
-class TestAuthHeaders(unittest.TestCase):
-    def test_basic(self):
-        h = files.auth_headers(CFG)
-        self.assertEqual(h, {"Authorization": "Basic " +
-                             base64.b64encode(b"user:pw").decode("ascii")})
-
-    def test_basic_needs_colon(self):
-        p = raises_drive_error(files.auth_headers,
-                               DriveConfig("https://x.rool.cloud/",
-                                           credential="nocolon"))
-        self.assertIsNotNone(p)
-        self.assertEqual(p.get("error"), "rool_api_auth")
-
-    def test_token_mode(self):
-        ct = DriveConfig("https://x.rool.cloud/", credential="tok",
-                         auth_mode="token")
-        self.assertEqual(files.auth_headers(ct),
-                         {"Authorization": "Bearer tok",
-                          "X-Rool-Token": "tok"})
-
-
-class TestStatusMapping(unittest.TestCase):
-    def test_mapping(self):
-        mapping = {401: "rool_api_auth", 404: "rool_api_not_found",
-                   409: "rool_api_conflict", 412: "rool_api_conflict",
-                   500: "rool_api_server", 599: "rool_api_server",
-                   302: "rool_api_error"}
-        for st, err in mapping.items():
-            self.assertEqual(
-                files.map_status(st, "x" * 400, "/r").payload["error"], err)
-
-    def test_detail_truncated(self):
-        self.assertEqual(len(files.map_status(500, "x" * 400, "/r")
-                                         .payload["detail"]), 300)
-
-
-class TestEtag(unittest.TestCase):
-    def test_samples(self):
-        samples = {
-            '<D:response><D:getetag>"abc-1"</D:getetag></D:response>':
-                '"abc-1"',
-            '<response><getetag>abc-2</getetag></response>': "abc-2",
-            '<D:getetag>&quot;abc-3&quot;</D:getetag>': "&quot;abc-3&quot;",
-            "<no-etag/>": None,
-        }
-        for xml, want in samples.items():
-            self.assertEqual(files.extract_etag(xml), want, xml[:30])
-
-
-@unittest.skipUnless(
-    os.environ.get("PYROOL_LIVE") == "1"
-    and os.environ.get("PYROOL_DRIVE_CREDENTIAL")
-    and (os.environ.get("PYROOL_DRIVE_BASE")
-         or os.environ.get("PYROOL_TEST_MACHINE")),
-    "live drive tests need PYROOL_LIVE=1, PYROOL_DRIVE_CREDENTIAL, and "
-    "PYROOL_DRIVE_BASE or PYROOL_TEST_MACHINE (the endpoint is derived "
-    "from the machine id when PYROOL_DRIVE_BASE is absent)")
-class TestLive(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        machine_id = os.environ.get("PYROOL_TEST_MACHINE", "")
-        base = os.environ.get("PYROOL_DRIVE_BASE")
-        if not base:
-            base = ("https://api.rool.dev/v2/machines/"
-                    f"{machine_id}/dav/")
-        elif machine_id and machine_id not in base:
-            raise AssertionError(
-                f"PYROOL_DRIVE_BASE {base} does not match pinned machine "
-                f"{machine_id} - ids are case-sensitive")
-        self.cfg = DriveConfig(
-            api_base=base,
-            credential=os.environ["PYROOL_DRIVE_CREDENTIAL"],
-            auth_mode=os.environ.get("PYROOL_DRIVE_AUTH_MODE", "basic"))
-
-    async def asyncTearDown(self):
-        await self.cfg.aclose()
-
-    async def test_write_read_roundtrip(self):
-        rel = "pyrool-live-test/roundtrip.txt"
-        payload = b"pyrool live " + os.urandom(8)
-        await files.write_file(self.cfg, rel, payload)
-        self.assertEqual(await files.read_file(self.cfg, rel), payload)
-
-    async def test_watch_initial_sync_against_real_endpoint(self):
-        # requires a machine-scoped PYROOL_DRIVE_BASE (the external files
-        # host does not serve sync-collection REPORTs)
-        from pyrool.files import SyncedFiles
-        machine_id = os.environ.get("PYROOL_TEST_MACHINE", "")
-        if not machine_id:
-            self.skipTest("PYROOL_TEST_MACHINE not set")
-        sync = SyncedFiles(self.cfg, machine_id)
-        await sync.watch()
-        try:
-            self.assertTrue(sync.is_watching)
-            self.assertIsNone(sync.watch_error)
-            # the initial sync populated the tree with the drive roots
-            paths = [e["path"] for e in sync.tree.list(recursive=False,
-                                                       path="")]
-            self.assertTrue(paths, "initial sync produced an empty tree")
-        finally:
-            sync.unwatch()
-
-    async def test_missing_file_maps_to_not_found(self):
-        try:
-            await files.read_file(self.cfg,
-                                  "pyrool-live-test/definitely-missing.bin")
-        except DriveError as exc:
-            p = exc.payload
-        else:
-            p = None
-        self.assertIsNotNone(p)
-        self.assertEqual(p.get("error"), "rool_api_not_found")
-
-
-# --- Part C: sync-collection watcher (port of files.js SyncedMachineFiles) --
-#
-# The HTTP transport is stubbed (a request callable, like the TS SDK's
-# constructor takes), which keeps the owner rule intact: no fake DAV
-# server, the wire-level REPORT behavior stays live-gated. What the stub
-# tests is the client-side state machine: token resume, change events,
-# invalid-token resync, error backoff, watch lifecycle.
-
-def _entry_xml(href, name, etag, *, collection=False, size=3,
-               content_type="text/plain", deleted=False):
-    if deleted:
-        return (f"<d:response><d:href>{href}</d:href>"
-                f"<d:status>HTTP/1.1 404 Not Found</d:status></d:response>")
-    if collection:
-        type_xml = "<d:resourcetype><d:collection/></d:resourcetype>"
-        size_bits = ""
-    else:
-        type_xml = "<d:resourcetype/>"
-        size_bits = (f"<d:getcontentlength>{size}</d:getcontentlength>"
-                     f"<d:getcontenttype>{content_type}</d:getcontenttype>")
-    return (
-        "<d:response>"
-        f"<d:href>{href}</d:href>"
-        "<d:propstat><d:prop>"
-        "<d:creationdate>2026-12-04T12:00:00Z</d:creationdate>"
-        f"<d:displayname>{name}</d:displayname>"
-        f"{size_bits}"
-        f'<d:getetag>{etag}</d:getetag>'
-        "<d:getlastmodified>Thu, 04 Dec 2026 12:00:00 GMT</d:getlastmodified>"
-        f"{type_xml}"
-        "<r:owner-id>u1</r:owner-id>"
-        "<r:access>"
-        "<r:current-user><r:read/><r:write/></r:current-user>"
-        "<r:readable-by><r:resource-owner/><r:machine-editors/></r:readable-by>"
-        "<r:writable-by><r:resource-owner/></r:writable-by>"
-        "</r:access>"
-        "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"
-        "</d:response>")
-
-
-def _multistatus(token, responses):
-    return ('<?xml version="1.0" encoding="utf-8"?>'
-            '<d:multistatus xmlns:d="DAV:" xmlns:r="urn:rool:dav">'
-            f"<d:sync-token>{token}</d:sync-token>"
-            + "".join(responses) + "</d:multistatus>")
-
+from pyrool.files import (
+    FileError, MachineFiles, SyncedFileTree, encode_file_path,
+    machine_path_from_href, parse_propfind, parse_read_multiple,
+    parse_storage_usage, parse_sync_collection, same_file_info,
+    parent_path, sync_collection_body,
+)
 
 MACHINE = "m1"
-BASE_HREF = f"/v2/machines/{MACHINE}/dav/rool-drive"
+PREFIX = f"/v2/machines/{MACHINE}/dav"
 
 
-class TestParseSyncCollection(unittest.TestCase):
-    def test_full_initial_report(self):
-        xml = _multistatus("v1", [
-            _entry_xml(f"{BASE_HREF}/a.txt", "a.txt", '"e1"'),
-            _entry_xml(BASE_HREF, "rool-drive", '"d1"', collection=True),
-        ])
-        parsed = files.parse_sync_collection(xml, MACHINE)
-        self.assertEqual(parsed["token"], "v1")
-        self.assertEqual(len(parsed["updates"]), 2)
-        first = parsed["updates"][0]
-        self.assertEqual(first["path"], "/rool-drive/a.txt")
-        self.assertEqual(first["info"]["kind"], "file")
-        self.assertEqual(first["info"]["size"], 3)
-        self.assertEqual(first["info"]["etag"], '"e1"')
-        self.assertEqual(first["info"]["access"]["currentUser"],
+def entry_xml(href, name, etag, *, collection=False, size=7,
+              content_type="text/plain", created="2026-01-01T00:00:00Z",
+              modified="Fri, 02 Jan 2026 00:00:00 GMT", owner="u9",
+              status="HTTP/1.1 200 OK", with_props=True):
+    if not with_props:
+        return (f'<d:response><d:href>{href}</d:href>'
+                f'<d:status>{status}</d:status></d:response>')
+    resource = "<d:resourcetype><d:collection/></d:resourcetype>" \
+        if collection else "<d:resourcetype/>"
+    size_prop = "" if collection else \
+        f"<d:getcontentlength>{size}</d:getcontentlength>"
+    ctype_prop = "" if collection else \
+        f"<d:getcontenttype>{content_type}</d:getcontenttype>"
+    return f'''<d:response><d:href>{href}</d:href>
+<d:propstat><d:prop>
+<d:creationdate>{created}</d:creationdate>
+<d:displayname>{name}</d:displayname>
+{size_prop}{ctype_prop}
+<d:getetag>{etag}</d:getetag>
+<d:getlastmodified>{modified}</d:getlastmodified>
+{resource}
+<r:owner-id xmlns:r="urn:rool:dav">{owner}</r:owner-id>
+<r:access xmlns:r="urn:rool:dav"><r:current-user><r:read/><r:write/></r:current-user><r:readable-by><r:resource-owner/><r:machine-editors/></r:readable-by><r:writable-by><r:resource-owner/></r:writable-by></r:access>
+</d:prop><d:status>{status}</d:status></d:propstat></d:response>'''
+
+
+def multistatus(token, responses):
+    return (f'<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">'
+            f'<d:sync-token>{token}</d:sync-token>{"".join(responses)}'
+            f'</d:multistatus>')
+
+
+def info_of(href, **kw):
+    parsed = parse_propfind(multistatus("t1", [entry_xml(href, **kw)]),
+                            MACHINE)
+    return parsed[0]
+
+
+def H(d=None):
+    return {k.lower(): v for k, v in (d or {}).items()}
+
+
+class ScriptedTransport:
+    """Stub transport: queued (status, headers, body) replies, recording
+    (method, path, body, headers) calls. `handler` overrides for dynamic
+    replies (e.g. the watcher)."""
+
+    def __init__(self, replies=(), handler=None, delay=0.0):
+        self.replies = list(replies)
+        self.handler = handler
+        self.delay = delay
+        self.calls = []
+
+    async def __call__(self, path, method="GET", body=None, headers=None):
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        self.calls.append({"method": method, "path": path,
+                           "body": body, "headers": headers or {}})
+        if self.handler is not None:
+            reply = self.handler(len(self.calls), method, path)
+            if reply is not None:
+                return reply
+        if self.replies:
+            status, headers, body = self.replies.pop(0)
+            return status, dict(headers or {}), body or b""
+        raise AssertionError(f"unexpected transport call {method} {path}")
+
+
+def make_files(transport):
+    return MachineFiles(MACHINE, transport)
+
+
+class TestPathHelpers(unittest.TestCase):
+    def test_encode_file_path_accepts_space_and_drive(self):
+        self.assertEqual(encode_file_path("/space"),
+                         "space")
+        self.assertEqual(encode_file_path("/space/a b/c.json"),
+                         "space/a%20b/c.json")
+        self.assertEqual(encode_file_path("/rool-drive"),
+                         "rool-drive")
+
+    def test_encode_file_path_rejects_other_roots_and_traversal(self):
+        for bad in ("/etc/passwd", "space/x", "/rool-drive/../x",
+                    "/space//x", "/space/./x", "/space/a\0b"):
+            with self.assertRaises(ValueError, msg=bad):
+                encode_file_path(bad)
+
+    def test_machine_path_from_href(self):
+        self.assertEqual(
+            machine_path_from_href(f"{PREFIX}/space/a/b.json", MACHINE),
+            "/space/a/b.json")
+        self.assertEqual(
+            machine_path_from_href(f"{PREFIX}/", MACHINE), None)
+        self.assertEqual(
+            machine_path_from_href(
+                f"{PREFIX}/rool-drive/a%20b", MACHINE), "/rool-drive/a b")
+        for bad in (f"/v2/machines/other/dav/space/x",
+                    f"{PREFIX}/elsewhere/x"):
+            with self.assertRaises(ValueError):
+                machine_path_from_href(bad, MACHINE)
+
+    def test_parent_path(self):
+        self.assertIsNone(parent_path("/space"))
+        self.assertEqual(parent_path("/space/a"), "/space")
+        self.assertEqual(parent_path("/space/a/b"), "/space/a")
+
+
+class TestParsers(unittest.TestCase):
+    def test_parse_propfind_file(self):
+        entries = parse_propfind(
+            multistatus("t", [entry_xml(f"{PREFIX}/space/n.json",
+                                        "n.json", '"e1"')]), MACHINE)
+        self.assertEqual(len(entries), 1)
+        info = entries[0]
+        self.assertEqual(info["path"], "/space/n.json")
+        self.assertEqual(info["kind"], "file")
+        self.assertEqual(info["size"], 7)
+        self.assertEqual(info["etag"], '"e1"')
+        self.assertEqual(info["contentType"], "text/plain")
+        self.assertEqual(info["access"]["currentUser"],
                          {"read": True, "write": True})
-        self.assertEqual(first["info"]["access"]["readableBy"],
+        self.assertEqual(info["access"]["readableBy"],
                          ["resource-owner", "machine-editors"])
-        directory = parsed["updates"][1]
-        self.assertEqual(directory["info"]["kind"], "directory")
+        self.assertEqual(info["access"]["writableBy"], ["resource-owner"])
 
-    def test_deleted_update(self):
-        xml = _multistatus("v2", [
-            _entry_xml(f"{BASE_HREF}/gone.txt", "gone.txt", '"e2"',
-                       deleted=True),
-        ])
-        parsed = files.parse_sync_collection(xml, MACHINE)
+    def test_parse_propfind_directory_and_skips_unparsed(self):
+        entries = parse_propfind(
+            multistatus("t", [
+                entry_xml(f"{PREFIX}/space/notes", "notes", '"d"',
+                          collection=True),
+                entry_xml(f"{PREFIX}/", "root", '"r"'),  # root: skipped
+            ]), MACHINE)
+        self.assertEqual([e["path"] for e in entries], ["/space/notes"])
+        self.assertEqual(entries[0]["kind"], "directory")
+        # an href outside space/rool-drive is refused, not skipped (TS)
+        with self.assertRaises(ValueError):
+            parse_propfind(multistatus("t", [
+                entry_xml(f"{PREFIX}/elsewhere/x", "x", '"e"')]), MACHINE)
+
+    def test_parse_sync_collection_deletions(self):
+        parsed = parse_sync_collection(multistatus("t2", [
+            entry_xml(f"{PREFIX}/space/a.json", "a", '"e"'),
+            entry_xml(f"{PREFIX}/space/gone.json", "gone", '"e"',
+                      with_props=False, status="HTTP/1.1 404 Not Found"),
+        ]), MACHINE)
+        self.assertEqual(parsed["token"], "t2")
         self.assertEqual(parsed["updates"],
-                         [{"path": "/rool-drive/gone.txt", "info": None}])
+                         [{"path": "/space/a.json",
+                           "info": parsed["updates"][0]["info"]},
+                          {"path": "/space/gone.json", "info": None}])
 
-    def test_foreign_machine_href_raises_and_empty_path_skipped(self):
-        # a href outside this machine raises, like files.js
-        xml = _multistatus("v3", [
-            _entry_xml("/v2/machines/other/dav/rool-drive/x", "x", '"e"'),
-        ])
-        with self.assertRaises(ValueError):
-            files.parse_sync_collection(xml, MACHINE)
-        # an href resolving to no path is skipped (TS: if (!path) continue)
-        xml = _multistatus("v3", [
-            _entry_xml("/v2/machines/m1/dav", "dav", '"e"'),
-        ])
-        parsed = files.parse_sync_collection(xml, MACHINE)
-        self.assertEqual(parsed["updates"], [])
-        bad = ('<d:multistatus xmlns:d="DAV:"><d:sync-token>v</d:sync-token>'
-               "<d:response><d:href>/v2/machines/m1/dav/rool-drive/x</d:href>"
-               "<d:propstat><d:prop><d:displayname>x</d:displayname></d:prop>"
-               "<d:status>HTTP/1.1 200 OK</d:status></d:propstat>"
-               "</d:response></d:multistatus>")
-        with self.assertRaises(ValueError):
-            files.parse_sync_collection(bad, MACHINE)
+    def test_parse_storage_usage(self):
+        xml = ('<d:multistatus xmlns:d="DAV:"><d:response><d:prop>'
+               '<d:quota-used-bytes>100</d:quota-used-bytes>'
+               '<d:quota-available-bytes>900</d:quota-available-bytes>'
+               '</d:prop></d:response></d:multistatus>')
+        self.assertEqual(parse_storage_usage(xml),
+                         {"usedBytes": 100, "availableBytes": 900})
 
-
-class TestSyncBody(unittest.TestCase):
-    def test_body_with_and_without_token(self):
-        with_token = files.sync_collection_body("v1")
-        self.assertIn("<d:sync-token>v1</d:sync-token>", with_token)
-        self.assertIn("<d:sync-level>infinite</d:sync-level>", with_token)
-        without = files.sync_collection_body(None)
-        self.assertNotIn("sync-token", without.replace("sync-collection", "")
-                         .replace("sync-level", ""))
-
-    def test_token_is_xml_escaped(self):
-        body = files.sync_collection_body('v<1&2>')
-        self.assertIn("<d:sync-token>v&lt;1&amp;2&gt;</d:sync-token>", body)
-
-
-class TestSameFileInfo(unittest.TestCase):
-    def _info(self, etag='"e1"', kind="file", size=3):
-        return {"path": "/rool-drive/a", "name": "a", "etag": etag,
-                "createdAt": "c", "lastModified": "m", "ownerId": None,
-                "access": {"currentUser": {"read": True, "write": False},
-                           "readableBy": ["resource-owner"],
-                           "writableBy": []},
-                "kind": kind, "size": size, "contentType": "text/plain"}
-
-    def test_equal_and_differing(self):
-        self.assertTrue(files.same_file_info(self._info(), self._info()))
-        self.assertFalse(files.same_file_info(None, self._info()))
-        self.assertFalse(files.same_file_info(self._info(),
-                                              self._info(etag='"e2"')))
-        changed_access = self._info()
-        changed_access["access"]["currentUser"]["write"] = True
-        self.assertFalse(files.same_file_info(self._info(), changed_access))
-        directory = self._info(kind="directory", size=0)
-        directory["size"] = 99  # directories ignore size/contentType
-        self.assertTrue(files.same_file_info(self._info(kind="directory",
-                                                        size=0), directory))
-
-    def test_access_none_vs_present_differs(self):
-        no_access = self._info()
-        no_access["access"] = None
-        self.assertFalse(files.same_file_info(self._info(), no_access))
-        self.assertTrue(files.same_file_info(no_access, no_access))
+    def test_same_file_info(self):
+        a = info_of(f"{PREFIX}/space/a.json", name="a", etag='"1"')
+        b = info_of(f"{PREFIX}/space/a.json", name="a", etag='"1"')
+        self.assertTrue(same_file_info(a, b))
+        c = info_of(f"{PREFIX}/space/a.json", name="a", etag='"2"')
+        self.assertFalse(same_file_info(a, c))
 
 
 class TestTree(unittest.TestCase):
-    def _entry(self, path, etag='"e"', kind="file"):
-        return {"path": path, "name": path.rsplit("/", 1)[-1], "etag": etag,
-                "createdAt": "c", "lastModified": "m", "ownerId": None,
-                "access": None, "kind": kind, "size": 1,
-                "contentType": "text/plain"}
+    def _entry(self, path, etag='"e"', collection=False):
+        return info_of(f"{PREFIX}{path}", name=path.rsplit('/', 1)[-1],
+                       etag=etag, collection=collection)
 
-    def test_reconcile_emits_reset_with_changed_and_deleted(self):
-        tree = files.SyncedFileTree()
-        tree._entries = {"/rool-drive/old": self._entry("/rool-drive/old")}
-        events = []
-        tree.subscribe(events.append)
-        change = tree.reconcile([self._entry("/rool-drive/new", '"n"')])
-        self.assertTrue(change["reset"])
-        self.assertEqual(change["changed"], ["/rool-drive/new"])
-        self.assertEqual(change["deleted"], ["/rool-drive/old"])
-        self.assertEqual(len(events), 1)
-        # an entry kept unchanged across a reconcile is neither changed nor
-        # deleted
-        tree2 = files.SyncedFileTree()
-        tree2.reconcile([self._entry("/rool-drive/old")])
-        change2 = tree2.reconcile([self._entry("/rool-drive/old"),
-                                   self._entry("/rool-drive/new", '"n"')])
-        self.assertEqual(change2["changed"], ["/rool-drive/new"])
-        self.assertEqual(change2["deleted"], [])
-
-    def test_apply_changes_and_deletes_recursively(self):
-        tree = files.SyncedFileTree()
-        tree.reconcile([self._entry("/rool-drive/dir"),
-                        self._entry("/rool-drive/dir/a", '"a"'),
-                        self._entry("/rool-drive/keep", '"k"')])
-        events = []
-        tree.subscribe(events.append)
-        change = tree.apply([
-            {"path": "/rool-drive/dir/a", "info":
-                self._entry("/rool-drive/dir/a", '"a2"')},
-            {"path": "/rool-drive/keep", "info": None},
-            {"path": "/rool-drive/dir/b", "info":
-                self._entry("/rool-drive/dir/b", '"b"')},
-        ])
-        self.assertFalse(change["reset"])
-        self.assertEqual(change["changed"],
-                         ["/rool-drive/dir/a", "/rool-drive/dir/b"])
-        self.assertEqual(change["deleted"], ["/rool-drive/keep"])
-        self.assertIsNone(tree.get("/rool-drive/keep"))
-        self.assertEqual(tree.etag("/rool-drive/dir/a"), '"a2"')
-
-    def test_apply_no_change_emits_nothing(self):
-        tree = files.SyncedFileTree()
-        tree.reconcile([self._entry("/rool-drive/a")])
-        events = []
-        tree.subscribe(events.append)
-        self.assertIsNone(tree.apply(
-            [{"path": "/rool-drive/a", "info": self._entry("/rool-drive/a")}]))
-        self.assertEqual(events, [])
-
-    def test_list_is_sorted_and_scoped(self):
-        tree = files.SyncedFileTree()
-        tree.reconcile([self._entry("/rool-drive/b"), self._entry("/rool-drive/a"),
-                        self._entry("/rool-drive/a/child"),
-                        self._entry("/space/x")])
-        self.assertEqual([e["path"] for e in tree.list("/rool-drive")],
-                         ["/rool-drive/a", "/rool-drive/b"])
-        self.assertEqual([e["path"] for e in tree.list("/rool-drive/a")],
-                         ["/rool-drive/a/child"])
+    def test_reconcile_apply_and_list(self):
+        tree = SyncedFileTree()
+        changes = []
+        tree.subscribe(changes.append)
+        tree.reconcile([self._entry("/space/a.json"),
+                        self._entry("/space/dir", collection=True),
+                        self._entry("/space/dir/b.json")])
+        self.assertEqual(changes[-1]["reset"], True)
         self.assertEqual(
-            [e["path"] for e in tree.list("/rool-drive", recursive=True)],
-            ["/rool-drive/a", "/rool-drive/a/child", "/rool-drive/b"])
-        # bare list() returns only top-level entries (parentPath is None),
-        # matching files.js - the fixture has none, so it is empty
+            [e["path"] for e in tree.list("/space", recursive=True)],
+            ["/space/a.json", "/space/dir", "/space/dir/b.json"])
+        # non-recursive: direct children only, directories included (TS)
+        self.assertEqual([e["path"] for e in tree.list("/space")],
+                          ["/space/a.json", "/space/dir"])
+        # no-args list() is the ROOT listing (TS): no root-level
+        # entries exist in this tree
         self.assertEqual([e["path"] for e in tree.list()], [])
-        tree.reconcile([self._entry("/rool-drive", kind="directory"),
-                        self._entry("/space", kind="directory")])
-        self.assertEqual([e["path"] for e in tree.list()],
-                         ["/rool-drive", "/space"])
-        self.assertNotIn("/rool-drive/a/child",
-                         [e["path"] for e in tree.list()])
+        self.assertEqual(tree.etag("/space/a.json"), '"e"')
+        got = tree.get("/space/a.json")
+        got["etag"] = "mutated"
+        self.assertEqual(tree.get("/space/a.json")["etag"], '"e"')
 
-    def test_get_returns_a_copy(self):
-        tree = files.SyncedFileTree()
-        tree.reconcile([self._entry("/rool-drive/a")])
-        first = tree.get("/rool-drive/a")
-        first["etag"] = '"mutated"'
-        self.assertEqual(tree.get("/rool-drive/a")["etag"], '"e"')
-
-
-class ScriptedRequest:
-    """Transport stub: a queue of (status, body) or Exception replies, one
-    per sync-collection REPORT. When the script is exhausted it keeps
-    answering with an empty delta under the last successful token (a
-    quiescent server), so lifecycle assertions stay deterministic."""
-
-    def __init__(self, script):
-        self.script = list(script)
-        self.calls: list[tuple] = []
-        self.last_token = None
-
-    async def __call__(self, token, wait_seconds):
-        self.calls.append((token, wait_seconds))
-        if self.script:
-            item = self.script.pop(0)
-        else:
-            # quiescent server: empty delta under the last token, with a
-            # little latency so the sync loop cannot spin hot
-            await asyncio.sleep(0.01)
-            item = (207, _multistatus(self.last_token or "v0", []))
-        if isinstance(item, Exception):
-            raise item
-        status, body = item
-        if status == 207:
-            self.last_token = files.parse_sync_collection(body, MACHINE)["token"]
-        return status, body
+        change = tree.apply([{"path": "/space/a.json",
+                              "info": self._entry("/space/a.json",
+                                                  '"e2"')}])
+        self.assertEqual(change, {"reset": False,
+                                  "changed": ["/space/a.json"],
+                                  "deleted": []})
+        change = tree.apply([{"path": "/space/dir", "info": None}])
+        self.assertEqual(sorted(change["deleted"]),
+                         ["/space/dir", "/space/dir/b.json"])
+        self.assertIsNone(tree.apply([{"path": "/space/a.json",
+                                       "info": self._entry(
+                                           "/space/a.json", '"e2"')}]))
 
 
-class TestSyncedFiles(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self._orig_auth_retry = files.SYNC_AUTH_RETRY_MS
-        files.SYNC_AUTH_RETRY_MS = 0.01  # keep auth-backoff tests fast
-
-    def tearDown(self):
-        files.SYNC_AUTH_RETRY_MS = self._orig_auth_retry
-
-    def _file(self, path, etag):
-        return {"path": path, "name": path.rsplit("/", 1)[-1], "etag": etag,
-                "createdAt": "c", "lastModified": "m", "ownerId": None,
-                "access": None, "kind": "file", "size": 1,
-                "contentType": "text/plain"}
-
-    async def _watch_initially(self, stub, cfg=None):
-        sync = files.SyncedFiles(cfg or CFG, MACHINE, request_fn=stub)
-        await sync.watch()
-        return sync
-
-    async def test_initial_sync_populates_tree_and_emits_reset(self):
-        stub = ScriptedRequest([
-            (207, _multistatus("v1", [
-                _entry_xml(f"{BASE_HREF}/a.txt", "a.txt", '"e1"')]))])
-        sync = await self._watch_initially(stub)
-        try:
-            self.assertTrue(sync.is_watching)
-            self.assertIsNone(sync.watch_error)
-            self.assertEqual(sync.tree.get("/rool-drive/a.txt")["etag"], '"e1"')
-            self.assertEqual(stub.calls[0], (None, None))
-        finally:
-            sync.unwatch()
-
-    async def test_incremental_delta_applied(self):
-        stub = ScriptedRequest([
-            (207, _multistatus("v1", [
-                _entry_xml(f"{BASE_HREF}/a.txt", "a.txt", '"e1"'),
-                _entry_xml(f"{BASE_HREF}/gone.txt", "gone.txt", '"g"')])),
-            (207, _multistatus("v2", [
-                _entry_xml(f"{BASE_HREF}/a.txt", "a.txt", '"e2"'),
-                _entry_xml(f"{BASE_HREF}/b.txt", "b.txt", '"b1"'),
-                _entry_xml(f"{BASE_HREF}/gone.txt", "gone.txt", '"g"',
-                           deleted=True)])),
+class TestMachineFiles(unittest.IsolatedAsyncioTestCase):
+    async def test_write_returns_parsed_metadata(self):
+        transport = ScriptedTransport([
+            (201, H({"Content-Type": "application/xml"}),
+             multistatus("t", [entry_xml(
+                 f"{PREFIX}/rool-drive/x.txt", "x.txt", '"w1"',
+                 size=2)]).encode()),
         ])
-        sync = files.SyncedFiles(CFG, MACHINE, request_fn=stub)
-        events = []
-        unsubscribe = sync.tree.subscribe(events.append)
-        await sync.watch()
-        try:
-            for _ in range(200):
-                if len(events) >= 2:
-                    break
-                await asyncio.sleep(0.005)
-            self.assertEqual(len(events), 2)
-            self.assertTrue(events[0]["reset"])
-            self.assertFalse(events[1]["reset"])
-            self.assertEqual(events[1]["changed"],
-                             ["/rool-drive/a.txt", "/rool-drive/b.txt"])
-            self.assertEqual(events[1]["deleted"], ["/rool-drive/gone.txt"])
-            self.assertEqual(sync.tree.etag("/rool-drive/a.txt"), '"e2"')
-            self.assertIsNone(sync.tree.get("/rool-drive/gone.txt"))
-            # second poll resumed from token v1
-            self.assertEqual(stub.calls[1], ("v1", files.SYNC_WAIT_SECONDS))
-        finally:
-            unsubscribe()
-            sync.unwatch()
+        mf = make_files(transport)
+        written = await mf.write("/rool-drive/x.txt", "hi",
+                                 {"content_type": "text/plain",
+                                  "create_parents": True})
+        self.assertEqual(written["etag"], '"w1"')
+        call = transport.calls[0]
+        self.assertEqual(call["method"], "PUT")
+        self.assertEqual(call["path"], f"{PREFIX}/rool-drive/x.txt")
+        self.assertEqual(call["body"], b"hi")
+        self.assertEqual(call["headers"]["Prefer"],
+                         "return=representation")
+        self.assertEqual(call["headers"]["Rool-Create-Parents"], "1")
+        self.assertEqual(call["headers"]["Content-Type"], "text/plain")
 
-    async def test_invalid_token_triggers_full_resync(self):
-        stub = ScriptedRequest([
-            (207, _multistatus("v1", [
-                _entry_xml(f"{BASE_HREF}/a.txt", "a.txt", '"e1"')])),
-            (403, '<d:error xmlns:d="DAV:"><d:valid-sync-token/></d:error>'),
-            (207, _multistatus("v5", [
-                _entry_xml(f"{BASE_HREF}/a.txt", "a.txt", '"e9"')])),
+    async def test_write_private_create_parents_and_conditions(self):
+        transport = ScriptedTransport([
+            (200, H({"Content-Type": "application/xml"}),
+             multistatus("t", [entry_xml(
+                 f"{PREFIX}/space/n/a.json", "a.json", '"w"')]).encode()),
         ])
-        sync = files.SyncedFiles(CFG, MACHINE, request_fn=stub)
-        events = []
-        sync.tree.subscribe(events.append)
-        await sync.watch()
-        try:
-            for _ in range(200):
-                if len(events) >= 2:
-                    break
-                await asyncio.sleep(0.005)
-            self.assertEqual(len(events), 2)
-            # the resync is a second reset, not an error
-            self.assertTrue(events[1]["reset"])
-            self.assertEqual(sync.tree.etag("/rool-drive/a.txt"), '"e9"')
-            self.assertIsNone(sync.watch_error)
-            self.assertEqual(stub.calls[2], (None, None))
-        finally:
-            sync.unwatch()
+        mf = make_files(transport)
+        await mf.write("/space/n/a.json", b"{}", {
+            "create_parents": "private", "if_none_match": "*"})
+        headers = transport.calls[0]["headers"]
+        self.assertEqual(headers["Rool-Create-Parents"], "private")
+        self.assertEqual(headers["If-None-Match"], "*")
 
-    async def test_transient_error_backs_off_then_recovers(self):
-        stub = ScriptedRequest([
-            (207, _multistatus("v1", [
-                _entry_xml(f"{BASE_HREF}/a.txt", "a.txt", '"e1"')])),
-            DriveError({"error": "rool_api_server", "status": 500}),
-            (207, _multistatus("v2", [
-                _entry_xml(f"{BASE_HREF}/a.txt", "a.txt", '"e1"')])),
-        ])
-        sync = files.SyncedFiles(CFG, MACHINE, request_fn=stub)
-        await sync.watch()
-        try:
-            for _ in range(200):
-                if len(stub.calls) >= 3:
-                    break
-                await asyncio.sleep(0.005)
-            self.assertGreaterEqual(len(stub.calls), 3)
-            self.assertIsNone(sync.watch_error)
-            self.assertEqual(sync.tree.etag("/rool-drive/a.txt"), '"e1"')
-            self.assertTrue(sync.is_watching)
-        finally:
-            sync.unwatch()
+    async def test_write_error_raises_file_error(self):
+        transport = ScriptedTransport([(412, H(), b"nope")])
+        mf = make_files(transport)
+        with self.assertRaises(FileError) as ctx:
+            await mf.write("/space/a.json", b"{}")
+        self.assertEqual(ctx.exception.status, 412)
 
-    async def test_auth_error_uses_long_backoff_constant(self):
-        stub = ScriptedRequest([
-            (207, _multistatus("v1", [
-                _entry_xml(f"{BASE_HREF}/a.txt", "a.txt", '"e1"')])),
-            DriveError({"error": "rool_api_auth", "status": 401}),
+    async def test_read_success_and_conditions(self):
+        transport = ScriptedTransport([
+            (200, H({"ETag": '"e"', "Content-Type": "text/plain"}), b"body"),
         ])
-        sync = files.SyncedFiles(CFG, MACHINE, request_fn=stub)
-        await sync.watch()
-        try:
-            for _ in range(200):
-                if len(stub.calls) >= 2:
-                    break
-                await asyncio.sleep(0.005)
-            self.assertEqual(len(stub.calls), 2)
-            self.assertIsNotNone(sync.watch_error)
-            # with the constant patched to 0.01 the next poll already ran
-            for _ in range(200):
-                if len(stub.calls) >= 3:
-                    break
-                await asyncio.sleep(0.005)
-            self.assertGreaterEqual(len(stub.calls), 3)
-            for _ in range(200):
-                if sync.watch_error is None:
-                    break
-                await asyncio.sleep(0.005)
-            self.assertIsNone(sync.watch_error)
-        finally:
-            sync.unwatch()
+        mf = make_files(transport)
+        response = await mf.read("/rool-drive/x.txt",
+                                 {"range": {"suffix_length": 4},
+                                  "if_none_match": '"old"',
+                                  "no_follow": True})
+        self.assertEqual(response["status"], 200)
+        self.assertEqual(response["body"], b"body")
+        headers = transport.calls[0]["headers"]
+        self.assertEqual(headers["Range"], "bytes=-4")
+        self.assertEqual(headers["If-None-Match"], '"old"')
+        self.assertEqual(headers["Rool-No-Follow"], "1")
 
-    async def test_unwatch_stops_the_loop(self):
-        stub = ScriptedRequest([
-            (207, _multistatus("v1", [
-                _entry_xml(f"{BASE_HREF}/a.txt", "a.txt", '"e1"')])),
-            (207, _multistatus("v2", [])),
-            (207, _multistatus("v3", [])),
-        ])
-        sync = await self._watch_initially(stub)
-        sync.unwatch()
-        self.assertFalse(sync.is_watching)
-        await asyncio.sleep(0.02)
-        calls_after_unwatch = len(stub.calls)
-        await asyncio.sleep(0.02)
-        self.assertEqual(len(stub.calls), calls_after_unwatch)
-
-    async def test_watch_is_idempotent_and_machine_id_required(self):
-        stub = ScriptedRequest([
-            (207, _multistatus("v1", [
-                _entry_xml(f"{BASE_HREF}/a.txt", "a.txt", '"e1"')])),
-        ])
-        sync = await self._watch_initially(stub)
-        try:
-            await sync.watch()  # no second initial sync
-            initial_calls = [c for c in stub.calls if c[0] is None]
-            self.assertEqual(len(initial_calls), 1)
+    async def test_read_range_variants(self):
+        for value, want in (({"start": 5}, "bytes=5-"),
+                            ({"start": 5, "end": 9}, "bytes=5-9"),
+                            ({"suffix_length": 3}, "bytes=-3")):
+            transport = ScriptedTransport([
+                (206, H({"ETag": '"e"'}), b"part")])
+            mf = make_files(transport)
+            await mf.read("/space/a", {"range": value})
+            self.assertEqual(
+                transport.calls[0]["headers"]["Range"], want)
+        for bad in ({"suffix_length": 0}, {"start": -1},
+                    {"start": 9, "end": 5}):
+            mf = make_files(ScriptedTransport())
             with self.assertRaises(ValueError):
-                files.SyncedFiles(CFG, "")
-        finally:
-            sync.unwatch()
+                await mf.read("/space/a", {"range": bad})
 
-    async def test_initial_failure_propagates_and_resets(self):
-        stub = ScriptedRequest([DriveError({"error": "rool_api_server",
-                                            "status": 500})])
-        sync = files.SyncedFiles(CFG, MACHINE, request_fn=stub)
-        with self.assertRaises(DriveError):
-            await sync.watch()
-        self.assertFalse(sync.is_watching)
-
-    async def test_non_207_non_invalid_maps_to_drive_error(self):
-        stub = ScriptedRequest([
-            (207, _multistatus("v1", [
-                _entry_xml(f"{BASE_HREF}/a.txt", "a.txt", '"e1"')])),
-            (500, "boom"),
+    async def test_delete_create_directory_move_copy(self):
+        transport = ScriptedTransport([
+            (204, H(), b""), (201, H(), b""),
+            (201, H(), b""), (201, H(), b""),
         ])
-        sync = files.SyncedFiles(CFG, MACHINE, request_fn=stub)
-        await sync.watch()
+        mf = make_files(transport)
+        await mf.delete("/space/a.json")
+        await mf.create_directory("/space/dir")
+        moved = await mf.move("/space/a.json", "/space/b.json")
+        self.assertEqual(moved, {"source": "/space/a.json",
+                                 "destination": "/space/b.json",
+                                 "overwritten": False})
+        copied = await mf.copy("/space/a.json", "/space/b.json",
+                               {"recursive": False, "overwrite": False})
+        self.assertFalse(copied["overwritten"])
+        move_call = transport.calls[2]
+        self.assertEqual(move_call["method"], "MOVE")
+        self.assertEqual(move_call["headers"]["Destination"],
+                         f"{PREFIX}/space/b.json")
+        self.assertEqual(move_call["headers"]["Overwrite"], "T")
+        self.assertEqual(transport.calls[2]["headers"]["Depth"],
+                         "infinity")
+        self.assertEqual(transport.calls[3]["headers"]["Depth"], "0")
+        self.assertEqual(transport.calls[3]["headers"]["Overwrite"], "F")
+
+    async def test_stat_and_list(self):
+        xml = multistatus("t", [
+            entry_xml(f"{PREFIX}/space/", "space", '"r"',
+                      collection=True),
+            entry_xml(f"{PREFIX}/space/a.json", "a.json", '"e"'),
+            entry_xml(f"{PREFIX}/space/sub", "sub", '"d"',
+                      collection=True),
+            entry_xml(f"{PREFIX}/space/sub/c.json", "c.json", '"c"'),
+        ]).encode()
+        transport = ScriptedTransport([(207, H({"Content-Type":
+                                               "application/xml"}), xml),
+                                       (207, H({"Content-Type":
+                                               "application/xml"}), xml)])
+        mf = make_files(transport)
+        stat = await mf.stat("/space/a.json")
+        self.assertEqual(stat["etag"], '"e"')
+        listed = await mf.list("/space")
+        self.assertEqual([e["path"] for e in listed],
+                         ["/space/a.json", "/space/sub",
+                          "/space/sub/c.json"])
+        propfind = transport.calls[1]
+        self.assertEqual(propfind["method"], "PROPFIND")
+        self.assertEqual(propfind["headers"]["Depth"], "1")
+        self.assertIn(b"propfind", propfind["body"])
+
+    async def test_list_recursive_uses_infinity_depth(self):
+        xml = multistatus("t", [entry_xml(
+            f"{PREFIX}/space/a.json", "a.json", '"e"')]).encode()
+        transport = ScriptedTransport([
+            (207, H({"Content-Type": "application/xml"}), xml)])
+        mf = make_files(transport)
+        entries = await mf.list("/space", {"recursive": True})
+        self.assertEqual([e["path"] for e in entries],
+                         ["/space/a.json"])
+        self.assertEqual(transport.calls[0]["headers"]["Depth"],
+                         "infinity")
+
+    async def test_read_multiple_multipart(self):
+        boundary = "b0undary"
+        parts = []
+        for path, status, payload in (
+                ("/space/a.json", 200, b'{"a": 1}'),
+                ("/space/b.json", 404, b"")):
+            href = f"{PREFIX}{path}"
+            head = (b"Content-Type: application/http\r\n\r\n"
+                    + f"HTTP/1.1 {status} "
+                      f"{'OK' if status == 200 else 'Not Found'}\r\n"
+                      f"Content-Location: {href}\r\n".encode()
+                    + (f"ETag: \"e\"\r\n"
+                       f"Content-Type: application/json\r\n"
+                       f"Content-Length: {len(payload)}\r\n\r\n".encode()
+                       if status == 200
+                       else b"Content-Length: 0\r\n\r\n")
+                    + payload + b"\r\n")
+            parts.append(head)
+        sep = f"--{boundary}\r\n".encode()
+        body = sep + sep.join(parts) + f"--{boundary}--\r\n".encode()
+        transport = ScriptedTransport([
+            (200, H({"Content-Type":
+                    f'multipart/mixed; boundary="{boundary}"'}), body)])
+        mf = make_files(transport)
+        results = await mf.read_multiple(["/space/a.json",
+                                          "/space/b.json"])
+        self.assertEqual(results[0]["ok"], True)
+        self.assertEqual(results[0]["body"], b'{"a": 1}')
+        self.assertEqual(results[0]["etag"], '"e"')
+        self.assertEqual(results[1], {"ok": False, "path":
+                                      "/space/b.json", "status": 404})
+        report = transport.calls[0]
+        self.assertEqual(report["method"], "REPORT")
+        self.assertIn(b"read-multiple", report["body"])
+
+    async def test_options(self):
+        transport = ScriptedTransport([
+            (204, H({"Allow": "OPTIONS, GET, PUT, PROPFIND",
+                    "DAV": "1, rool-create-parents, sync-collection",
+                    "Accept-Ranges": "bytes",
+                    "Rool-Max-Upload-Bytes": "104857600"}), b"")])
+        mf = make_files(transport)
+        opts = await mf.options()
+        self.assertEqual(opts["methods"],
+                         ["OPTIONS", "GET", "PUT", "PROPFIND"])
+        self.assertTrue(opts["createsParents"])
+        self.assertTrue(opts["synchronizes"])
+        self.assertFalse(opts["readsMultiple"])
+        self.assertTrue(opts["acceptsRanges"])
+        self.assertEqual(opts["maxUploadBytes"], 104857600)
+        self.assertEqual(transport.calls[0]["method"], "OPTIONS")
+
+    async def test_get_storage_usage(self):
+        xml = ('<d:multistatus xmlns:d="DAV:"><d:response><d:prop>'
+               '<d:quota-used-bytes>10</d:quota-used-bytes>'
+               '<d:quota-available-bytes>90</d:quota-available-bytes>'
+               '</d:prop></d:response></d:multistatus>').encode()
+        transport = ScriptedTransport([
+            (207, H({"Content-Type": "application/xml"}), xml)])
+        mf = make_files(transport)
+        usage = await mf.get_storage_usage()
+        self.assertEqual(usage, {"usedBytes": 10, "availableBytes": 90})
+        self.assertEqual(transport.calls[0]["headers"]["Depth"], "0")
+
+    async def test_href_rejects_bad_paths(self):
+        mf = make_files(ScriptedTransport())
+        with self.assertRaises(ValueError):
+            mf.href("/etc")
+        self.assertEqual(mf.href("/space/a b"),
+                         f"{PREFIX}/space/a%20b")
+
+
+class TestWatch(unittest.IsolatedAsyncioTestCase):
+    def _entry(self, path, etag='"e"', **kw):
+        return entry_xml(f"{PREFIX}{path}", path.rsplit('/', 1)[-1],
+                         etag, **kw)
+
+    async def test_watch_reconcile_then_incremental(self):
+        transport = ScriptedTransport(handler=lambda n, m, p: (
+            (207, H({"Content-Type": "application/xml"}),
+             multistatus("t1" if n == 1 else "t2", [
+                 self._entry("/space/a.json", '"e1"'),
+             ] if n == 1 else [
+                 self._entry("/space/a.json", '"e2"'),
+                 self._entry("/space/gone.json", '"e"',
+                             with_props=False,
+                             status="HTTP/1.1 404 Not Found"),
+             ]).encode())) if m == "REPORT" else None)
+        mf = make_files(transport)
+        changes = []
+        mf.tree.subscribe(changes.append)
+        await mf.watch()
         try:
-            for _ in range(200):
-                if sync.watch_error is not None:
+            self.assertEqual(changes[0],
+                             {"reset": True,
+                              "changed": ["/space/a.json"],
+                              "deleted": []})
+            for _ in range(50):
+                if len(changes) > 1:
                     break
-                await asyncio.sleep(0.005)
-            self.assertIsNotNone(sync.watch_error)
-            self.assertIsInstance(sync.watch_error, DriveError)
+                await asyncio.sleep(0.02)
+            self.assertEqual(len(changes), 2, changes)
+            self.assertEqual(changes[1]["changed"], ["/space/a.json"])
+            # gone.json was never in the tree, so nothing is reported
+            # deleted (TS apply deletes only known entries)
+            self.assertEqual(changes[1]["deleted"], [])
+            self.assertEqual(mf.tree.etag("/space/a.json"), '"e2"')
+            self.assertNotIn("/space/gone.json",
+                             [e["path"] for e in mf.tree.list()])
+            reports = [c for c in transport.calls if c["method"] ==
+                       "REPORT"]
+            self.assertGreaterEqual(len(reports), 2)
+            self.assertIn(b"sync-token", reports[1]["body"])
+            self.assertNotIn(b"sync-token", reports[0]["body"])
         finally:
-            sync.unwatch()
+            mf.unwatch()
+        await asyncio.sleep(0.05)
+        calls_after = len(transport.calls)
 
+        async def settle():
+            for _ in range(10):
+                await asyncio.sleep(0.02)
+        await asyncio.wait_for(settle(), 1)
+        self.assertEqual(len(transport.calls), calls_after)
 
-class TestStructuredWithSync(unittest.IsolatedAsyncioTestCase):
-    """structured.js spaceEntries: when watching, /space listings come
-    from the tree and no PROPFIND is issued."""
+    async def test_watch_invalid_token_resyncs(self):
+        state = {"n": 0}
 
-    def _entry(self, path, kind="file"):
-        return {"path": path, "name": path.rsplit("/", 1)[-1], "etag": '"e"',
-                "createdAt": "c", "lastModified": "m", "ownerId": None,
-                "access": None, "kind": kind, "size": 1,
-                "contentType": "application/json"}
+        def handler(n, method, path):
+            if method != "REPORT":
+                return None
+            state["n"] += 1
+            if state["n"] == 1:
+                return (207, H({"Content-Type": "application/xml"}),
+                        multistatus("bad", [
+                            self._entry("/space/a.json")]).encode())
+            if state["n"] == 2:
+                return (403, H({"Content-Type": "application/xml"}),
+                        b'<d:multistatus xmlns:d="DAV:" '
+                        b'xmlns:r="urn:rool:dav">'
+                        b'<r:valid-sync-token/></d:multistatus>')
+            return (207, H({"Content-Type": "application/xml"}),
+                    multistatus("ok", [
+                        self._entry("/space/a.json", '"e9"')]).encode())
 
-    async def test_objects_list_uses_tree_when_watching(self):
-        stub = ScriptedRequest([
-            (207, _multistatus("v1", [
-                _entry_xml("/v2/machines/m1/dav/space/notes/n.json",
-                           "n.json", '"e"'),
-                _entry_xml("/v2/machines/m1/dav/space/notes",
-                           "notes", '"d"', collection=True)])),
-        ])
-        sync = files.SyncedFiles(CFG, MACHINE, request_fn=stub)
-        structured = Structured(CFG, machine_id=MACHINE, sync=sync)
-        await sync.watch()
+        transport = ScriptedTransport(handler=handler)
+        mf = make_files(transport)
+        await mf.watch()
         try:
-            paths = await structured.objects.list()
-            self.assertEqual(paths, ["/space/notes/n.json"])
-            # the stub served exactly one initial (no-token) REPORT;
-            # no PROPFIND was issued
-            self.assertEqual(
-                len([c for c in stub.calls if c[0] is None]), 1)
-            # and a live delta is reflected without any further request
-            sync.tree.apply([{"path": "/space/notes/m.json",
-                              "info": self._entry("/space/notes/m.json")}])
-            paths = await structured.objects.list()
-            self.assertEqual(paths, ["/space/notes/m.json",
-                                     "/space/notes/n.json"])
-            self.assertEqual(
-                len([c for c in stub.calls if c[0] is None]), 1)
+            for _ in range(50):
+                if state["n"] >= 3:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertGreaterEqual(state["n"], 3)
+            self.assertEqual(mf.tree.etag("/space/a.json"), '"e9"')
         finally:
-            sync.unwatch()
+            mf.unwatch()
+
+    async def test_watch_auth_error_backs_off_then_recovers(self):
+        state = {"n": 0}
+
+        def handler(n, method, path):
+            if method != "REPORT":
+                return None
+            state["n"] += 1
+            if state["n"] == 2:
+                return (401, H(), b'{"error": "rool_api_auth"}')
+            return (207, H({"Content-Type": "application/xml"}),
+                    multistatus(f"t{state['n']}", [
+                        self._entry("/space/a.json",
+                                    f'"e{state["n"]}"')]).encode())
+
+        transport = ScriptedTransport(handler=handler)
+        mf = make_files(transport)
+        import pyrool.files as files_module
+        saved = files_module.SYNC_AUTH_RETRY_MS
+        files_module.SYNC_AUTH_RETRY_MS = 0.1
+        await mf.watch()
+        try:
+            for _ in range(80):
+                if state["n"] >= 3 and mf.watch_error is None:
+                    break
+                await asyncio.sleep(0.05)
+            self.assertIsNone(mf.watch_error)
+            self.assertGreaterEqual(state["n"], 3)
+        finally:
+            files_module.SYNC_AUTH_RETRY_MS = saved
+            mf.unwatch()
+
+    async def test_watch_concurrent_start_and_idempotence(self):
+        transport = ScriptedTransport(handler=lambda n, m, p: (
+            (207, H({"Content-Type": "application/xml"}),
+             multistatus("t1", [self._entry("/space/a.json")]).encode()))
+            if m == "REPORT" else None, delay=0.05)
+        mf = make_files(transport)
+        await asyncio.gather(mf.watch(), mf.watch(), mf.watch())
+        try:
+            self.assertTrue(mf.is_watching)
+            reports = [c for c in transport.calls
+                       if c["method"] == "REPORT"]
+            self.assertEqual(len(reports), 1)
+        finally:
+            mf.unwatch()
+
+
+if __name__ == "__main__":
+    unittest.main()

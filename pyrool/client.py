@@ -221,7 +221,16 @@ class RoolClient:
         headers = await self._headers(accept, body)
         if extra_headers:
             headers.update(extra_headers)
-        data = json.dumps(body).encode() if body is not None else None
+        # DAV-over-OAuth (machine.files) sends raw XML/bytes bodies; dict
+        # bodies stay JSON (the API convention). A str is UTF-8 bytes.
+        if body is None:
+            data = None
+        elif isinstance(body, bytes):
+            data = body
+        elif isinstance(body, str):
+            data = body.encode("utf-8")
+        else:
+            data = json.dumps(body).encode()
         tokens = await self._tokens()
         session = await self._http_session()
         req_timeout = aiohttp.ClientTimeout(

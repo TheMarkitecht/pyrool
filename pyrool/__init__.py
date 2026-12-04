@@ -12,13 +12,14 @@ without Node. Covers only what the porting projects need so far:
 - conversations: agent conversation API - create/list/prompt/follow/cancel
   (ported from the SDK agents.js)
 - exec: run commands on a machine (framed stream, port of exec.js)
-- files: WebDAV drive API (ported from mcp-cowork; see files.py docstring)
-- files watching: SyncedFiles keeps a local tree in step with the drive
-  via long-polling sync-collection REPORTs (port of files.js
-  SyncedMachineFiles); structured.Structured accepts one as `sync=` and
-  then lists /space from the tree, like structured.js spaceEntries
-- structured: /space collections & objects over the drive API (ported
-  from structured.js; see structured.py docstring)
+- files: machine.files - the SDK's file APIs (port of files.js
+  SyncedMachineFiles) over the OAuth transport against the
+  machine-scoped DAV endpoint, incl. the synced tree and watch()
+- structured: machine.collections / machine.objects - /space collections
+  & objects built on machine.files (faithful port of structured.js)
+- dav: NARROW retained module - generic DAV over a dedicated WebDAV
+  credential for the external files host (ported from mcp-cowork); not
+  the SDK path, kept for tools that must use credential auth
 - email_access: user-level allowlist of external senders for the
   machines' email addresses (port of email-access.js), incl. watch()
 - acl: AclClient.get() - the signed-in user's capability matrix
@@ -44,15 +45,15 @@ from .auth import (
 )
 from .problem import RoolProblem
 from . import conversations
+from . import dav
 from . import files
 from . import email_access
 from . import events
 from . import structured
 from .client import RoolClient
 from .email_access import EmailAccess
-from .files import DriveConfig, SyncedFiles
+from .dav import DriveConfig, SyncedFiles
 from .machine import MachineAgents, RoolMachine
-from .structured import Structured
 
 __version__ = "0.2.0"
 
@@ -62,8 +63,7 @@ __all__ = [
     "RoolClient",
     "RoolMachine",
     "MachineAgents",
-    "Structured",
-    "DriveConfig",
+        "DriveConfig",
     "SyncedFiles",
     "EmailAccess",
     "conversations",

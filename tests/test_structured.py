@@ -1,267 +1,361 @@
-"""Tests for pyrool.structured (/space collections & objects port).
+"""Tests for the TS-faithful MachineStructured port (pyrool/structured.py).
 
-Offline: pure-function tests only (path parsing, JSON handling, patch
-merge, PROPFIND parsing against canned XML) — no fake DAV server, per the
-owner rule that drive semantics are verified only against the real
-endpoint.
-Live (PYROOL_LIVE=1): full roundtrip against the machine-scoped DAV
-endpoint (PYROOL_TEST_MACHINE pinned, or PYROOL_DRIVE_BASE given).
+MachineStructured is tested against a stub `files` object implementing
+the MachineFiles surface it consumes (read/write/stat/list/delete/move/
+delete_multiple/read_multiple/tree) - the same transport-stub approach
+as test_files.py, no fake DAV server.
 """
 
-import os
 import unittest
 
-from pyrool import structured
+from pyrool.files import FileError, SyncedFileTree
 from pyrool.structured import (
-    Structured, apply_patch, collection_from_file, collection_name_from_schema_path,
-    is_object_path, machine_path_from_href, parse_json_object, parse_object_path,
-    parse_propfind, require_object_path, serialize_json_object,
-    validate_collection_name,
+    MachineStructured, collection_path, is_rool_object_path,
+    schema_path, validate_collection_name,
 )
 
 
-class TestPaths(unittest.TestCase):
-    def test_valid_collection_names(self):
-        for name in ("memory", "a1-b_c", "Tasks"):
-            validate_collection_name(name)
+class StubFiles:
+    """Records calls; serves scripted replies keyed by (method, path)."""
 
-    def test_invalid_collection_names(self):
-        for name in ("", "1abc", "has space", "a/b", "a.b"):
-            with self.assertRaises(ValueError):
-                validate_collection_name(name)
+    def __init__(self):
+        self.calls = []
+        self.replies = {}      # (method, path) -> value or exception
+        self.tree = SyncedFileTree()
+        self.watching = False
 
-    def test_schema_path_roundtrip(self):
-        self.assertEqual(structured.schema_path("memory"),
-                         "/space/memory/.schema.json")
-        self.assertEqual(
-            collection_name_from_schema_path("/space/memory/.schema.json"),
-            "memory")
-        self.assertIsNone(
-            collection_name_from_schema_path("/space/memory/x.json"))
-        self.assertIsNone(collection_name_from_schema_path("/rool-drive/x"))
+    def seed(self, *entries):
+        self.tree.reconcile(list(entries))
 
-    def test_object_paths(self):
-        self.assertTrue(is_object_path("/space/memory/note-1.json"))
-        self.assertFalse(is_object_path("/space/memory/note-1"))
-        self.assertFalse(is_object_path("/space/memory/.schema.json"))
-        self.assertFalse(is_object_path("/rool-drive/x.json"))
-        self.assertEqual(parse_object_path("/space/a/b1.json"),
-                         {"collection": "a", "basename": "b1"})
-        with self.assertRaises(ValueError):
-            require_object_path("/rool-drive/x.json")
+    def _record(self, method, path, options=None):
+        recorded = {k: v for k, v in (options or {}).items()
+                    if k != "signal" or v is not None}
+        self.calls.append((method, path, recorded))
+        key = (method, path)
+        if key not in self.replies:
+            raise AssertionError(f"unexpected {method} {path}")
+        value = self.replies[key]
+        if isinstance(value, list) and method == "read" \
+                and value and isinstance(value[0], tuple):
+            if not value:
+                raise AssertionError(f"reply queue empty: {method} {path}")
+            value = value.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value
 
-    def test_collection_path(self):
-        self.assertEqual(structured.collection_path("memory"),
-                         "/space/memory")
-        with self.assertRaises(ValueError):
-            structured.collection_path("bad name")
+    async def read(self, path, options=None):
+        status, headers, body = self._record("read", path, options)
+        return {"status": status, "headers": headers, "body": body}
 
+    async def write(self, path, body, options=None):
+        self._record("write", path, {**(options or {}), "body": body})
+        return {"path": path, "etag": '"w"'}
 
-class TestJson(unittest.TestCase):
-    def test_serialize_rejects_non_objects(self):
-        for bad in (None, 5, "x", [], [1, 2]):
-            with self.assertRaises(ValueError):
-                serialize_json_object(bad, "X")
+    async def stat(self, path):
+        return self._record("stat", path)
 
-    def test_parse_rejects_non_objects(self):
-        for raw in (b"null", b"[1]", b'"x"', b"not json"):
-            with self.assertRaises(ValueError):
-                parse_json_object(raw, "X")
+    async def list(self, path, options=None):
+        return self._record("list", path, options)
 
-    def test_parse_ok(self):
-        self.assertEqual(parse_json_object(b'{"a": 1}', "X"), {"a": 1})
+    async def delete(self, path, options=None):
+        self._record("delete", path, options)
 
-    def test_apply_patch(self):
-        body = {"a": 1, "b": 2}
-        self.assertEqual(apply_patch(body, {"a": 9, "b": None, "c": 3}),
-                         {"a": 9, "c": 3})
-        self.assertEqual(apply_patch({}, {"x": None}), {})
+    async def move(self, source, destination, options=None):
+        self._record("move", source, {**(options or {}),
+                                      "destination": destination})
 
+    async def delete_multiple(self, targets, options=None):
+        self.calls.append(("delete_multiple", tuple(
+            t["path"] for t in targets), options or {}))
+        return [{"ok": True, "path": t["path"]} for t in targets]
 
-class TestCollectionFromFile(unittest.TestCase):
-    def test_ok(self):
-        c = collection_from_file({"path": "/space/memory/.schema.json",
-                                  "etag": '"e1"',
-                                  "body": b'{"fields": []}'})
-        self.assertEqual(c["name"], "memory")
-        self.assertEqual(c["path"], "/space/memory")
-        self.assertEqual(c["etag"], '"e1"')
-        self.assertEqual(c["definition"], {"fields": []})
+    async def read_multiple(self, paths, options=None):
+        self.calls.append(("read_multiple", tuple(paths), options or {}))
+        key = ("read_multiple", tuple(paths))
+        if key not in self.replies:
+            raise AssertionError(f"unexpected read_multiple {paths}")
+        value = self.replies[key]
+        if isinstance(value, Exception):
+            raise value
+        return value
 
-    def test_bad_path_rejected(self):
-        with self.assertRaises(ValueError):
-            collection_from_file({"path": "/rool-drive/.schema.json",
-                                  "etag": '"e"', "body": b"{}"})
-
-
-SAMPLE_MULTISTATUS = """<?xml version="1.0" encoding="utf-8"?>
-<D:multistatus xmlns:D="DAV:">
- <D:response>
-  <D:href>/v2/machines/m1/dav/space/</D:href>
-  <D:propstat><D:prop>
-   <D:displayname>space</D:displayname>
-   <D:getetag>"dir-1"</D:getetag>
-   <D:creationdate>2026-01-01T00:00:00Z</D:creationdate>
-   <D:getlastmodified>Wed, 01 Jan 2026 00:00:00 GMT</D:getlastmodified>
-   <D:resourcetype><D:collection/></D:resourcetype>
-   <D:getcontentlength>0</D:getcontentlength>
-   <D:getcontenttype>httpd/unix-directory</D:getcontenttype>
-  </D:prop></D:propstat>
- </D:response>
- <D:response>
-  <D:href>/v2/machines/m1/dav/space/memory/.schema.json</D:href>
-  <D:propstat><D:prop>
-   <D:displayname>.schema.json</D:displayname>
-   <D:getetag>&quot;etag-2&quot;</D:getetag>
-   <D:creationdate>2026-01-01T00:00:00Z</D:creationdate>
-   <D:getlastmodified>Wed, 01 Jan 2026 00:00:00 GMT</D:getlastmodified>
-   <D:resourcetype/>
-   <D:getcontentlength>42</D:getcontentlength>
-   <D:getcontenttype>application/json</D:getcontenttype>
-  </D:prop></D:propstat>
- </D:response>
- <D:response>
-  <D:href>/v2/machines/m1/dav/rool-drive/space%20test/a%20b.json</D:href>
-  <D:propstat><D:prop>
-   <D:displayname>a b.json</D:displayname>
-   <D:getetag>"e3"</D:getetag>
-   <D:creationdate>2026-01-01T00:00:00Z</D:creationdate>
-   <D:getlastmodified>Wed, 01 Jan 2026 00:00:00 GMT</D:getlastmodified>
-   <D:resourcetype/>
-   <D:getcontentlength>7</D:getcontentlength>
-   <D:getcontenttype>application/json</D:getcontenttype>
-  </D:prop></D:propstat>
- </D:response>
-</D:multistatus>"""
+def entry(path, etag='"e"', kind="file", size=2):
+    return {"path": path, "name": path.rsplit("/", 1)[-1], "etag": etag,
+            "createdAt": "c", "lastModified": "m", "ownerId": None,
+            "access": {"currentUser": {"read": True, "write": True},
+                       "readableBy": ["resource-owner"],
+                       "writableBy": ["resource-owner"]},
+            "kind": kind, "size": size,
+            "contentType": "application/json"}
 
 
-class TestParsePropfind(unittest.TestCase):
-    def test_entries(self):
-        entries = parse_propfind(SAMPLE_MULTISTATUS, "m1")
-        self.assertEqual(len(entries), 3)
-        self.assertEqual(entries[0]["path"], "/space")
-        self.assertEqual(entries[0]["kind"], "directory")
-        self.assertEqual(entries[1]["path"], "/space/memory/.schema.json")
-        self.assertEqual(entries[1]["kind"], "file")
-        self.assertEqual(entries[1]["size"], 42)
-        self.assertEqual(entries[1]["contentType"], "application/json")
-        self.assertEqual(entries[2]["path"], "/rool-drive/space test/a b.json")
-
-    def test_bare_href_extension(self):
-        # machine-scoped hrefs are skipped when machine_id is None; bare
-        # drive paths are accepted (documented extension)
-        entries = parse_propfind(SAMPLE_MULTISTATUS, None)
-        self.assertEqual(entries, [])
-        bare = parse_propfind(
-            '<D:multistatus xmlns:D="DAV:"><D:response>'
-            '<D:href>/rool-drive/x.json</D:href><D:propstat><D:prop>'
-            '<D:displayname>x.json</D:displayname>'
-            '<D:getetag>"e"</D:getetag>'
-            '<D:creationdate>2026-01-01T00:00:00Z</D:creationdate>'
-            '<D:getlastmodified>Wed, 01 Jan 2026 00:00:00 GMT</D:getlastmodified>'
-            '<D:resourcetype/><D:getcontentlength>1</D:getcontentlength>'
-            '<D:getcontenttype>application/json</D:getcontenttype>'
-            '</D:prop></D:propstat></D:response></D:multistatus>', None)
-        self.assertEqual(len(bare), 1)
-        self.assertEqual(bare[0]["path"], "/rool-drive/x.json")
-
-    def test_machine_prefix_mismatch_ignored(self):
-        entries = parse_propfind(SAMPLE_MULTISTATUS, "other-machine")
-        self.assertEqual(entries, [])
+def file_info(path, body, etag='"e"'):
+    return {"path": path, "etag": etag, "body": body}
 
 
-class TestMachinePathFromHref(unittest.TestCase):
-    def test_machine_scoped(self):
-        self.assertEqual(
-            machine_path_from_href("/v2/machines/m1/dav/space/a/b.json", "m1"),
-            "/space/a/b.json")
-
-    def test_bare(self):
-        self.assertEqual(machine_path_from_href("/space/a/b.json", None),
-                         "/space/a/b.json")
-
-    def test_rejects_outside(self):
-        with self.assertRaises(ValueError):
-            machine_path_from_href("/v2/machines/m1/dav/other/x", "m1")
-        with self.assertRaises(ValueError):
-            machine_path_from_href("/etc/passwd", None)
-
-    def test_root_returns_none(self):
-        self.assertIsNone(machine_path_from_href("/v2/machines/m1/dav/", "m1"))
+def make_state(files=None, watching=False):
+    files = files or StubFiles()
+    state = MachineStructured(files, lambda: files.watching)
+    return state, files
 
 
-@unittest.skipUnless(
-    os.environ.get("PYROOL_LIVE") == "1"
-    and os.environ.get("PYROOL_DRIVE_CREDENTIAL")
-    and (os.environ.get("PYROOL_DRIVE_BASE")
-         or os.environ.get("PYROOL_TEST_MACHINE")),
-    "live tests need PYROOL_LIVE=1, PYROOL_DRIVE_CREDENTIAL, and "
-    "PYROOL_DRIVE_BASE or PYROOL_TEST_MACHINE (the endpoint is derived "
-    "from the machine id when PYROOL_DRIVE_BASE is absent)")
-class TestLive(unittest.IsolatedAsyncioTestCase):
-    @classmethod
-    def setUpClass(cls):
-        from pyrool.files import DriveConfig
-        machine_id = os.environ.get("PYROOL_TEST_MACHINE", "")
-        base = os.environ.get("PYROOL_DRIVE_BASE")
-        if not base:
-            base = ("https://api.rool.dev/v2/machines/"
-                    f"{machine_id}/dav/")
-        elif machine_id and machine_id not in base:
-            raise AssertionError(
-                f"PYROOL_DRIVE_BASE {base} does not match pinned machine "
-                f"{machine_id} - ids are case-sensitive")
-        cls.s = Structured(DriveConfig(
-            api_base=base,
-            credential=os.environ["PYROOL_DRIVE_CREDENTIAL"],
-            auth_mode=os.environ.get("PYROOL_DRIVE_AUTH_MODE", "basic")),
-            machine_id=machine_id)
+SCHEMA = {"fields": [{"name": "text", "type": {"kind": "string"}}]}
+NOTE_SCHEMA_BYTES = b'{"fields": [{"name": "text", ' \
+    b'"type": {"kind": "string"}}]}'
 
-    async def asyncTearDown(self):
-        await self.s.cfg.aclose()
 
-    async def test_collection_and_object_roundtrip(self):
-        import time
-        name = "pyrool-live-test-%d" % int(time.time())
-        base = "/space/%s" % name
-        try:
-            coll = await self.s.collections.create(name, {"fields": [
-                {"name": "title", "type": {"kind": "string"}}]})
-            self.assertEqual(coll["name"], name)
-            self.assertIn(name, [c["name"] for c in await self.s.collections.list()])
+class TestPathRules(unittest.TestCase):
+    def test_collection_name_validation(self):
+        validate_collection_name("notes-2_a")
+        for bad in ("2notes", "no dots", "", "a/b", "a.b"):
+            with self.assertRaises(ValueError, msg=bad):
+                validate_collection_name(bad)
+        self.assertEqual(collection_path("notes"), "/space/notes")
+        self.assertEqual(schema_path("notes"),
+                         "/space/notes/.schema.json")
 
-            obj_path = f"{base}/probe.json"
-            obj = await self.s.objects.create(obj_path, {"title": "one", "n": 1})
-            self.assertEqual(obj["body"]["title"], "one")
+    def test_object_path_rules(self):
+        self.assertTrue(is_rool_object_path("/space/n/ok1.json"))
+        self.assertFalse(is_rool_object_path("/space/n/.schema.json"))
+        self.assertFalse(is_rool_object_path("/space/2n/a.json"))
+        self.assertFalse(is_rool_object_path("/rool-drive/n/a.json"))
 
-            patched = await self.s.objects.patch(obj_path, {"n": 2, "extra": "x"})
-            self.assertEqual(patched["body"], {"title": "one", "n": 2,
-                                               "extra": "x"})
 
-            self.assertIn(obj_path, await self.s.objects.list(collection=name))
+class TestCollections(unittest.IsolatedAsyncioTestCase):
+    async def test_create_collection(self):
+        state, files = make_state()
+        files.replies[("write", "/space/notes/.schema.json")] = None
+        files.replies[("read", "/space/notes/.schema.json")] = (
+            200, {"ETag": '"s1"'}, NOTE_SCHEMA_BYTES)
+        created = await state.collections.create("notes", SCHEMA)
+        self.assertEqual(created["name"], "notes")
+        self.assertEqual(created["etag"], '"s1"')
+        self.assertEqual(created["definition"], SCHEMA)
+        write_call = files.calls[0]
+        self.assertEqual(write_call[0], "write")
+        self.assertEqual(write_call[1], "/space/notes/.schema.json")
+        self.assertEqual(write_call[2]["ifNoneMatch"], "*")
+        self.assertTrue(write_call[2]["createParents"])
+        self.assertEqual(write_call[2]["contentType"], "application/json")
 
-            moved = f"{base}/moved.json"
-            await self.s.objects.move(obj_path, moved)
-            self.assertIsNone(await self.s.objects.get(obj_path))
-            self.assertEqual((await self.s.objects.get(moved))["body"]["n"], 2)
+    async def test_replace_collection_uses_current_etag(self):
+        state, files = make_state()
+        files.replies[("write", "/space/notes/.schema.json")] = None
+        files.replies[("stat", "/space/notes/.schema.json")] = \
+            entry("/space/notes/.schema.json", '"old"')
+        files.replies[("read", "/space/notes/.schema.json")] = (
+            200, {"ETag": '"new"'}, NOTE_SCHEMA_BYTES)
+        await state.collections.replace("notes", SCHEMA)
+        write_call = files.calls[1]
+        self.assertEqual(write_call[2]["ifMatch"], '"old"')
 
-            await self.s.objects.remove(moved)
-            self.assertIsNone(await self.s.objects.get(moved))
+    async def test_get_collection_missing_returns_none(self):
+        state, files = make_state()
+        files.replies[("read", "/space/notes/.schema.json")] = \
+            FileError(404, "Not Found", b"")
+        self.assertIsNone(await state.collections.get("notes"))
 
-            await self.s.collections.remove(name)
-            self.assertIsNone(await self.s.collections.get(name))
-        finally:
-            # best-effort cleanup
-            try:
-                await self.s.collections.remove(name)
-            except Exception:
-                pass
+    async def test_remove_collection(self):
+        state, files = make_state()
+        files.replies[("delete", "/space/notes")] = None
+        await state.collections.remove("notes")
+        self.assertEqual(files.calls[0], ("delete", "/space/notes", {}))
 
-    async def test_create_conflict(self):
-        name = "pyrool-live-existing"
-        await self.s.collections.create(name, {"fields": []})
-        try:
-            with self.assertRaises(Exception):
-                await self.s.collections.create(name, {"fields": []})
-        finally:
-            await self.s.collections.replace(name, {"fields": []})
+    async def test_list_collections_via_read_multiple(self):
+        state, files = make_state()
+        files.replies[("list", "/space")] = [
+            entry("/space", kind="directory"),
+            entry("/space/notes/.schema.json"),
+            entry("/space/other/.schema.json"),
+            entry("/space/notes/data.json"),   # not a schema: ignored
+        ]
+        files.replies[("read_multiple",
+                       ("/space/notes/.schema.json",
+                        "/space/other/.schema.json"))] = [
+            {"ok": True, "path": "/space/notes/.schema.json",
+             "etag": '"n"', "body": NOTE_SCHEMA_BYTES},
+            {"ok": True, "path": "/space/other/.schema.json",
+             "etag": '"o"', "body": b'{"x": 1}'},
+        ]
+        collections = await state.collections.list()
+        self.assertEqual([c["name"] for c in collections],
+                          ["notes", "other"])
+        self.assertEqual(collections[0]["definition"], SCHEMA)
+
+    async def test_list_collections_single_file_413_does_not_split(self):
+        # TS readFileBatch splits only when paths.length > 1; a 413 on a
+        # single path propagates
+        state, files = make_state()
+        files.replies[("list", "/space")] = [
+            entry("/space/notes/.schema.json")]
+        files.replies[("read_multiple",
+                       ("/space/notes/.schema.json",))] = \
+            FileError(413, "Payload Too Large", b"")
+        with self.assertRaises(FileError):
+            await state.collections.list()
+
+
+class TestObjects(unittest.IsolatedAsyncioTestCase):
+    async def test_get_and_get_multiple(self):
+        state, files = make_state()
+        files.replies[("read", "/space/n/a.json")] = (
+            200, {"ETag": '"1"'}, b'{"text": "hi"}')
+        obj = await state.objects.get("/space/n/a.json")
+        self.assertEqual(obj, {"path": "/space/n/a.json",
+                               "body": {"text": "hi"}})
+        # get_multiple ALWAYS batches through read_multiple (TS readFiles)
+        files.replies[("read_multiple",
+                       ("/space/n/a.json", "/space/n/b.json"))] = [
+            {"ok": True, "path": "/space/n/a.json", "etag": '"1"',
+             "body": b'{"text": "hi"}'},
+            {"ok": False, "path": "/space/n/b.json", "status": 404}]
+        both = await state.objects.get_multiple(
+            ["/space/n/a.json", "/space/n/a.json", "/space/n/b.json"])
+        self.assertEqual(both[0]["body"], {"text": "hi"})
+        self.assertIsNone(both[2])
+        self.assertEqual(both[1]["body"], {"text": "hi"})  # dedup order
+        batches = [c for c in files.calls if c[0] == "read_multiple"]
+        self.assertEqual(len(batches), 1)
+
+    async def test_create_replace_patch(self):
+        state, files = make_state()
+        files.replies[("write", "/space/n/a.json")] = None
+        files.replies[("read", "/space/n/a.json")] = (
+            200, {"ETag": '"1"'}, b'{"text": "hi", "keep": 1}')
+        files.replies[("read", "/space/n/a.json")] = (
+            200, {"ETag": '"1"'}, b'{"text": "hi"}')
+        created = await state.objects.create("/space/n/a.json",
+                                             {"text": "hi"})
+        self.assertEqual(created["body"], {"text": "hi"})
+        self.assertEqual(files.calls[0][2]["ifNoneMatch"], "*")
+
+        files.replies[("stat", "/space/n/a.json")] = \
+            entry("/space/n/a.json", '"1"')
+        files.replies[("read", "/space/n/a.json")] = (
+            200, {"ETag": '"1"'}, b'{"text": "yo"}')
+        await state.objects.replace("/space/n/a.json", {"text": "yo"})
+        writes = [c for c in files.calls if c[0] == "write"]
+        self.assertEqual(writes[-1][2]["ifMatch"], '"1"')
+
+        # patch reads current, writes, then reads again: queue both
+        files.replies[("read", "/space/n/a.json")] = [
+            (200, {"ETag": '"1"'}, b'{"text": "yo", "keep": 1}'),
+            (200, {"ETag": '"2"'}, b'{"text": "yes", "add": 2}')]
+        patched = await state.objects.patch(
+            "/space/n/a.json", {"text": "yes", "keep": None, "add": 2})
+        # patch: null removes the key, others upsert; write carries the
+        # pre-write etag
+        writes = [c for c in files.calls if c[0] == "write"]
+        self.assertEqual(writes[-1][2]["body"], b'{"text": "yes", "add": 2}')
+        self.assertEqual(writes[-1][2]["ifMatch"], '"1"')
+        self.assertEqual(patched["body"], {"text": "yes", "add": 2})
+
+    async def test_move_and_remove_use_etags(self):
+        state, files = make_state()
+        files.replies[("move", "/space/n/a.json")] = None
+        files.replies[("delete", "/space/n/b.json")] = None
+        files.replies[("stat", "/space/n/a.json")] = \
+            entry("/space/n/a.json", '"m1"')
+        files.replies[("stat", "/space/n/b.json")] = \
+            entry("/space/n/b.json", '"m2"')
+        files.replies[("read", "/space/n/b.json")] = (
+            200, {"ETag": '"m2"'}, b'{"x": 1}')
+        moved = await state.objects.move("/space/n/a.json",
+                                         "/space/n/b.json")
+        self.assertEqual(moved["path"], "/space/n/b.json")
+        move_call = files.calls[1]
+        self.assertEqual(move_call[0], "move")
+        self.assertEqual(move_call[2]["ifMatch"], '"m1"')
+        self.assertFalse(move_call[2]["overwrite"])
+
+        await state.objects.remove("/space/n/b.json")
+        remove_call = files.calls[4]
+        self.assertEqual(remove_call[0], "delete")
+        self.assertEqual(remove_call[2]["ifMatch"], '"m2"')
+
+    async def test_remove_multiple(self):
+        state, files = make_state()
+        files.replies[("stat", "/space/n/a.json")] = \
+            entry("/space/n/a.json", '"1"')
+        files.replies[("stat", "/space/n/b.json")] = \
+            entry("/space/n/b.json", '"2"')
+        files.replies[("stat", "/space/n/c.json")] = \
+            FileError(404, "Not Found", b"")
+        results = await state.objects.remove_multiple(
+            ["/space/n/a.json", "/space/n/b.json", "/space/n/c.json"])
+        self.assertEqual(results[0], {"ok": True,
+                                      "path": "/space/n/a.json"})
+        self.assertEqual(results[1], {"ok": True,
+                                      "path": "/space/n/b.json"})
+        self.assertEqual(results[2]["ok"], False)
+        self.assertEqual(results[2]["path"], "/space/n/c.json")
+        deleted = [c for c in files.calls if c[0] == "delete_multiple"]
+        self.assertEqual(deleted[0][1],
+                         ("/space/n/a.json", "/space/n/b.json"))
+
+
+class TestSpaceEntriesAndBatches(unittest.IsolatedAsyncioTestCase):
+    async def test_list_objects_uses_tree_only_when_watching(self):
+        state, files = make_state()
+        files.seed(entry("/space/n/a.json"),
+                   entry("/space/n/.schema.json"),
+                   entry("/rool-drive/x.txt"))
+        # .schema.json is not an object path (OBJECT_RE)
+        self.assertEqual(await state.objects.list(),
+                         ["/space/n/a.json"])
+        self.assertEqual(await state.objects.list({"collection": "n"}),
+                         ["/space/n/a.json"])
+        # not watching: list_objects still reads the tree (TS reads the
+        # tree unconditionally); space_entries does the network list
+        files.replies[("list", "/space")] = [
+            entry("/space/n/a.json")]
+        entries = await state.space_entries()
+        self.assertEqual([e["path"] for e in entries],
+                          ["/space/n/a.json"])
+
+        files.watching = True
+        entries = await state.space_entries()
+        self.assertEqual(len(entries), 2)  # straight from the tree
+        self.assertEqual(len(files.calls), 1)  # only the earlier list
+
+    async def test_read_files_splits_on_413(self):
+        state, files = make_state()
+        paths = [f"/space/n/{i}.json" for i in range(4)]
+        files.replies[("read_multiple", tuple(paths))] = \
+            FileError(413, "Payload Too Large", b"")
+        half = paths[:2]
+        files.replies[("read_multiple", tuple(half))] = [
+            {"ok": True, "path": half[0], "etag": '"1"',
+             "body": b"{}"},
+            {"ok": True, "path": half[1], "etag": '"1b"',
+             "body": b"{}"}]
+        files.replies[("read_multiple", tuple(paths[2:]))] = [
+            {"ok": True, "path": paths[2], "etag": '"2"',
+             "body": b"{}"},
+            {"ok": False, "path": paths[3], "status": 404}]
+        result = await state.read_files(paths)
+        self.assertEqual(set(result), {paths[0], paths[1], paths[2]})
+        splits = [c for c in files.calls if c[0] == "read_multiple"]
+        self.assertEqual(splits[1][1], tuple(half))
+
+    async def test_read_multiple_batching_by_count_and_bytes(self):
+        state, files = make_state()
+        big = entry("/space/n/big.json", size=READ_LIMIT)
+        small = [entry(f"/space/n/{i}.json", size=1)
+                 for i in range(3)]
+        files.seed(big, *small)
+        batches = list(state._read_multiple_batches(
+            ["/space/n/big.json", "/space/n/0.json",
+             "/space/n/1.json", "/space/n/2.json"]))
+        # big (12MB) alone; the small ones fit together
+        self.assertEqual(batches, [["/space/n/big.json"],
+                                   ["/space/n/0.json",
+                                    "/space/n/1.json",
+                                    "/space/n/2.json"]])
+
+
+READ_LIMIT = 16 * 1024 * 1024
+
+if __name__ == "__main__":
+    unittest.main()

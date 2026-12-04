@@ -1,5 +1,12 @@
 """Machine and agent APIs, ported from @rool-dev/sdk dist/machine.js and agents.js.
 
+Also wires the SDK's files/structured surface: `machine.files` (port of
+files.js SyncedMachineFiles), `machine.collections` and `machine.objects`
+(port of structured.js), and `machine.unwatch()`. The WebDAV-credential
+API below (webdav_credentials_*) is machine.webdavCredentials from the
+TS SDK - credential management, kept distinct from the OAuth transport
+that machine.files uses.
+
 asyncio port: every network method is a coroutine; exec_stream and
 search_all are async generators."""
 
@@ -30,6 +37,29 @@ class RoolMachine:
         self.client = client
         self.path = f"/v2/machines/{urllib.parse.quote(machine_id, safe='')}"
         self.agents = MachineAgents(self)
+        # TS machine.js: this.files = createMachineFiles(id, transport.send);
+        # structured collections/objects build on it. The transport adapter
+        # maps MachineFiles' callable contract onto RoolClient.request.
+        from .files import MachineFiles
+        from .structured import MachineStructured
+        self.files = MachineFiles(machine_id, self._files_transport)
+        structured = MachineStructured(self.files,
+                                       lambda: self.files.is_watching)
+        self.collections = structured.collections
+        self.objects = structured.objects
+
+    async def _files_transport(self, path, method="GET", body=None,
+                               headers=None):
+        """Adapter: MachineFiles' request contract onto RoolClient.request.
+        Bodies arrive as bytes/str/None (never dict - MachineFiles
+        encodes everything itself); dict bodies would be JSON-encoded by
+        the client, which is why the contract forbids them."""
+        return await self.client.request(path, method, body,
+                                         extra_headers=headers)
+
+    def unwatch(self) -> None:
+        """Stop the machine.files watcher, if running (TS machine.js)."""
+        self.files.unwatch()
 
     async def get(self) -> dict:
         """The machine summary."""
