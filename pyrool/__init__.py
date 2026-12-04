@@ -14,6 +14,8 @@ without Node. Covers only what the porting projects need so far:
   from structured.js; see structured.py docstring)
 - email_access: user-level allowlist of external senders for the
   machines' email addresses (port of email-access.js)
+- events: long-polling event subscription (port of events.js),
+  at client.events.subscribe(listener)
 - conversations: agent conversation API - create/list/prompt/follow/cancel
   (ported from the SDK agents.js; see conversations.py docstring)
 
@@ -32,6 +34,7 @@ from .problem import RoolProblem
 from . import conversations
 from . import files
 from . import email_access
+from . import events
 from . import structured
 from .client import RoolClient
 from .machine import MachineAgents, RoolMachine
@@ -48,6 +51,7 @@ __all__ = [
     "files",
     "structured",
     "email_access",
+    "events",
     "RoolProblem",
     "normalize_url",
     "resolve_auth_url",

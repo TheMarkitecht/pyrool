@@ -16,6 +16,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from .events import RoolEventPoller, POLL_TIMEOUT_SECONDS as EVENTS_POLL_TIMEOUT
 from .problem import throw_problem
 
 DEFAULT_API_URL = "https://api.rool.dev"
@@ -70,11 +71,28 @@ class RoolClient:
         self.app_version = app_version
         self.timeout = timeout
         self._machines: dict[str, "RoolMachine"] = {}
+        self.events = RoolEventPoller(
+            poll=self._events_poll, get_session=self.get_session)
 
     # -- endpoints ----------------------------------------------------------
 
     def get_session(self) -> dict:
         return self.request_json("/v2/session")
+
+    def _events_poll(self, sync_token: str):
+        """Long-poll the events endpoint. Returns (status, parsed report
+        on 200 else raw bytes). 55s request timeout like the SDK's
+        poll timeout, with Prefer: wait=45."""
+        status, _headers, payload = self.request(
+            f"/v2/events?syncToken={urllib.parse.quote(sync_token, safe='')}",
+            extra_headers={"Prefer": "wait=45"},
+            timeout=EVENTS_POLL_TIMEOUT)
+        if status == 200 and payload:
+            try:
+                payload = json.loads(payload)
+            except ValueError:
+                pass
+        return status, payload
 
     def get_user(self) -> dict:
         data = self.request_json("/v2/me")
@@ -188,7 +206,8 @@ class RoolClient:
         return json.loads(payload.decode())
 
     def request(self, path: str, method: str = "GET", body: dict | None = None,
-                accept: str = "application/json"):
+                accept: str = "application/json", extra_headers: dict | None = None,
+                timeout: float | None = None):
         """Returns (status, headers, raw bytes); raises RoolProblem on errors
         only via request_json - raw callers see the status themselves."""
         url = f"{self.api_url}{path}"
@@ -209,6 +228,8 @@ class RoolClient:
             headers["Authorization"] = f"Bearer {tokens['accessToken']}"
             if tokens.get("roolToken"):
                 headers["X-Rool-Token"] = tokens["roolToken"]
+        if extra_headers:
+            headers.update(extra_headers)
         data = json.dumps(body).encode() if body is not None else None
         if data is not None:
             headers["Content-Type"] = "application/json"
@@ -216,7 +237,7 @@ class RoolClient:
         for retry in range(ROUTE_CHANGE_MAX_RETRIES + 1):
             request = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                with urllib.request.urlopen(request, timeout=self.timeout if timeout is None else timeout) as response:
                     status, response_headers, payload = (
                         response.status, response.headers, response.read())
             except urllib.error.HTTPError as error:
