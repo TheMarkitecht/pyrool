@@ -103,7 +103,16 @@ class TestSearch(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(os.environ.get("PYROOL_LIVE") == "1",
                      "live tests need PYROOL_LIVE=1 plus PYROOL_TEST_MACHINE")
 class TestLive(unittest.IsolatedAsyncioTestCase):
+    """Search live tests against fixtures the test itself places on the
+    pinned machine - a unique /space object and a unique /rool-drive
+    file - so no external fixture content is required. Uses the
+    webdav-credentials API for drive access (no PYROOL_DRIVE_* setup),
+    and removes everything it created."""
+
+    TAG_PREFIX = "pyroolsearch"
+
     async def asyncSetUp(self):
+        import time
         from pyrool import NodeAuth
         auth = NodeAuth()
         if not auth.is_authenticated():
@@ -117,31 +126,100 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
                 machine_id = (await self.client.list_machines())["machines"][0]["id"]
             except Exception:
                 machine_id = None
-        self.machine = self.client.machine(machine_id) if machine_id else None
+        if not machine_id:
+            self.skipTest("no machine available")
+        self.machine = self.client.machine(machine_id)
+        self.created_credential = None
+        self.s = None
+        self.cfg = None
+
+        # Drive access via a self-created, self-revoked credential.
+        try:
+            self.created_credential = await \
+                self.machine.webdav_credentials_create(
+                    f"{self.TAG_PREFIX}-{int(time.time())}")
+        except Exception as exc:
+            await self.client.close()
+            self.skipTest(
+                f"cannot create a WebDAV credential "
+                f"(machine.webdavCredentials.create required): {exc}")
+        from pyrool.files import DriveConfig
+        self.cfg = DriveConfig(api_base=self.created_credential["url"],
+                               credential=(f"{self.created_credential['username']}:"
+                                           f"{self.created_credential['password']}"),
+                               auth_mode="basic")
+        from pyrool.structured import Structured
+        self.s = Structured(self.cfg, machine_id=machine_id)
+
+        # Unique fixtures: one /space object, one /rool-drive file.
+        self.tag = f"{self.TAG_PREFIX}{int(time.time() * 1000) % 10 ** 10}"
+        self.collection = self.tag  # collection names are lowercase
+        await self.s.collections.create(self.collection, {
+            "fields": [{"name": "text", "type": {"kind": "string"}}]})
+        await self.s.objects.create(f"/space/{self.collection}/probe.json",
+                                    {"text": f"needle {self.tag} hay"})
+        from pyrool.files import write_file
+        self.file_path = f"/rool-drive/{self.tag}.txt"
+        await write_file(self.cfg, self.file_path,
+                        f"needle {self.tag} hay".encode())
 
     async def asyncTearDown(self):
+        try:
+            if self.s is not None:
+                await self.s.objects.remove(
+                    f"/space/{self.collection}/probe.json")
+                await self.s.collections.remove(self.collection)
+        except Exception:
+            pass
+        try:
+            if self.cfg is not None:
+                from pyrool.files import request as dav_request
+                await dav_request(self.cfg, "DELETE", self.file_path)
+        except Exception:
+            pass
+        try:
+            if self.cfg is not None:
+                await self.cfg.aclose()
+        except Exception:
+            pass
+        try:
+            if self.created_credential is not None:
+                await self.machine.webdav_credentials_revoke(
+                    self.created_credential["id"])
+        except Exception:
+            pass
         await self.client.close()
 
-    async def test_search_known_object(self):
-        # The fixture (Mark's hodl-strategy memory object) lives on the
-        # fixture machine's /space; pinned machines without it must skip,
-        # not fail. Override with PYROOL_LIVE_FIXTURE_MACHINE.
-        fixture_machine = os.environ.get("PYROOL_LIVE_FIXTURE_MACHINE",
-                                         "MACHINEID")
-        pinned = os.environ.get("PYROOL_TEST_MACHINE")
-        if pinned and pinned != fixture_machine:
-            self.skipTest(
-                f"fixture object lives on {fixture_machine}, "
-                f"but the suite is pinned to {pinned}")
-        page = await self.machine.search("hodl strategy", types=("objects",),
-                                         limit=5)
+    async def _hit_paths(self, query, types, limit=5):
+        page = await self.machine.search(query, types=types, limit=limit)
         self.assertIn("results", page)
         self.assertIsInstance(page["incomplete"], bool)
-        hits = [r["path"] for r in page["results"]]
-        self.assertTrue(any("hodl" in p.lower() for p in hits),
-                        f"expected hodl-strategy hit, got {hits}")
+        return [r["path"] for r in page["results"]]
 
-    async def test_search_files_finds_readme(self):
-        page = await self.machine.search("pyrool", types=("files",), limit=5)
-        self.assertIsInstance(page, dict)
-        self.assertTrue(all(r["type"] == "files" for r in page["results"]))
+    async def test_search_finds_placed_object(self):
+        hits = await self._hit_paths(self.tag, ("objects",))
+        self.assertTrue(
+            any(self.collection in p for p in hits),
+            f"expected the placed object in {hits}")
+
+    async def test_search_finds_placed_file(self):
+        hits = await self._hit_paths(self.tag, ("files",))
+        self.assertTrue(
+            any(self.tag in p for p in hits),
+            f"expected the placed file in {hits}")
+
+    async def test_search_type_filter_respected(self):
+        object_hits = await self._hit_paths(self.tag, ("objects",))
+        file_hits = await self._hit_paths(self.tag, ("files",))
+        self.assertTrue(object_hits, "object fixture not indexed")
+        self.assertTrue(file_hits, "file fixture not indexed")
+        self.assertTrue(all(self.collection in p or "/space/" in p
+                            for p in object_hits),
+                        f"objects search returned non-objects: {object_hits}")
+        self.assertTrue(all(self.file_path in p or "/rool-drive/" in p
+                            for p in file_hits),
+                        f"files search returned non-files: {file_hits}")
+
+
+if __name__ == "__main__":
+    unittest.main()
