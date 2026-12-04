@@ -123,6 +123,16 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
 
     async def test_search_known_object(self):
+        # The fixture (Mark's hodl-strategy memory object) lives on the
+        # fixture machine's /space; pinned machines without it must skip,
+        # not fail. Override with PYROOL_LIVE_FIXTURE_MACHINE.
+        fixture_machine = os.environ.get("PYROOL_LIVE_FIXTURE_MACHINE",
+                                         "MACHINEID")
+        pinned = os.environ.get("PYROOL_TEST_MACHINE")
+        if pinned and pinned != fixture_machine:
+            self.skipTest(
+                f"fixture object lives on {fixture_machine}, "
+                f"but the suite is pinned to {pinned}")
         page = await self.machine.search("hodl strategy", types=("objects",),
                                          limit=5)
         self.assertIn("results", page)

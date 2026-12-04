@@ -248,11 +248,16 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
             await self.client.close()
 
     async def test_roundtrip_conversation(self):
-        self.client = client_for.__wrapped__ if False else None
         from pyrool.client import RoolClient
         self.client = RoolClient(get_tokens=self.auth.get_tokens,
                                  app_name="pyrool-live")
-        machine = self.client.machine(os.environ["PYROOL_LIVE_MACHINE"])
+        machine_id = (os.environ.get("PYROOL_LIVE_MACHINE")
+                      or os.environ.get("PYROOL_TEST_MACHINE"))
+        if not machine_id:
+            rows = await self.client.list_machines()
+            rows = rows.get("machines", rows) if isinstance(rows, dict) else rows
+            machine_id = rows[0]["id"]
+        machine = self.client.machine(machine_id)
         agent_id = os.environ.get("PYROOL_LIVE_AGENT", "rool")
         conv = machine.agents.conversations(agent_id)
         state = await conv.create(name="pyrool live test")
