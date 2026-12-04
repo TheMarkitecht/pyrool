@@ -261,7 +261,7 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
         agent_id = os.environ.get("PYROOL_LIVE_AGENT", "rool")
         conv = machine.agents.conversations(agent_id)
         state = await conv.create(name="pyrool live test")
-        cid = state.get("id")
+        cid = state["id"]
         try:
             await conv.prompt(cid, "Reply with the single word: pong")
             events = []

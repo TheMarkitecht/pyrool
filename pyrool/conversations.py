@@ -115,12 +115,20 @@ class Conversations:
 
     async def create(self, conversation_id: str | None = None, name: str | None = None,
                visibility: str = "private") -> dict:
-        """Create a conversation (id defaults to a random UUID)."""
+        """Create a conversation (id defaults to a random UUID).
+
+        Like the TS SDK's createConversation, the id is generated on the
+        client and the conversation is PUT at that id; the returned dict
+        carries that id alongside the server's stored metadata.
+        """
         conversation_id = conversation_id or str(uuid.uuid4())
         metadata: dict = {"visibility": visibility}
         if name is not None:
             metadata["name"] = name
-        return await self.replace(conversation_id, metadata)
+        stored = await self.replace(conversation_id, metadata)
+        if isinstance(stored, dict):
+            return {**stored, "id": conversation_id}
+        return {"id": conversation_id}
 
     async def rename(self, conversation_id: str, name: str | None) -> None:
         """Set or clear the conversation name."""
