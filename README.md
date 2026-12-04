@@ -52,6 +52,41 @@ are no threads anywhere in the package.
   must be called inside a running event loop.
 - `pyrool/problem.py` - `RoolProblem` (port of `problem.js`).
 
+## Coverage vs `@rool-dev/sdk` 5.6.8
+
+The SDK ships 24 modules. Status of each in pyrool:
+
+**Ported (core, client-level):**
+
+| TS module | pyrool | Notes / deliberate deviations |
+|---|---|---|
+| `client.js` | `client.py` | one reused aiohttp session; 421 route-change retry, 401-refresh, `RoolProblem` preserved. No `AbortSignal` (use timeouts). |
+| `auth-node.js`, `auth-url.js`, `auth-base.js` | `auth.py` | browser sign-in + refresh; shares the Node credential file. `webbrowser` runs in an executor (the only thread, and it is the stdlib's, not ours). |
+| `problem.js` | `problem.py` | full. |
+| `agents.js` | `machine.py` (agent half) + `conversations.py` (conversation half) | endpoints 1:1; `follow`/`prompt` are async generators. |
+| `machine.js` (partial) | `machine.py`, `exec.py` | `list`/`get`/`create`/`delete`, `search`, `get_models`, `exec`/`exec_stream`. The machine sub-APIs (below) are NOT ported. |
+| `exec.js` | `exec.py` | framed stream, lost-output integrity check, `stdin`/`timeoutMs`/`asUserId`. |
+| `search.js` | `machine.search` / `search_all` | `search_all` is a pyrool convenience; TS exposes only the paged call. |
+| `files.js` (API half) | `files.py` | borrowed from mcp-cowork's Python port; ETag concurrency preserved. `files.watch()` itself is ported (next row). |
+| `files.js` (watcher half) | `files.py` (`SyncedFiles`, `SyncedFileTree`) | sync-collection REPORT long poll, token resume, 403 resync, backoff 250ms→5s (60s auth). `r:access` parsed only when present (external endpoint may omit it). |
+| `structured.js` | `structured.py` | collections/objects; `sync=` mirrors `spaceEntries`. `get_multiple` reads sequentially (no multipart read-multiple endpoint). |
+| `email-access.js` | `email_access.py` | full, including `watch()`. |
+| `acl.js` | `acl.py` | `get()` only; `watch()` deliberately omitted (WatchedValue cache). |
+| `events.js` | `events.py` | long-poll loop as an asyncio task; threads instead of TS async. |
+
+**Not ported (no pyrool consumer needs them yet):**
+
+| TS module | What it is | Port when |
+|---|---|---|
+| `account.js` | account management (~20 methods): settings, billing (`topUp`, `stopAutoRecharge`), providers, members/invites/roles/limits | a script manages accounts or billing |
+| `machine.js` sub-APIs | `metadata` (theme/icon/instructions), `settings`, `checkpoints`, `members`, `invites`, `webdavCredentials`, `mcpProviders`, `mcpConnections`, `machineImage` selection, `stop`/`setType`/`move` | the matching admin task is scripted |
+| `machine-images.js` + `machine-image-files.js` | hub publish/list/get + archive reader | building or installing machine images from Python |
+| `sharing.js`-family endpoints | sharing state (distinct from `acl`, which reports your own capabilities) | a script needs share state |
+| `watched-value.js` | reactive cache (coalescing, stale-fetch guard, backoff, keep-vs-clear) | a second `watch()`-style API lands; then port once and refactor `email_access.watch()` onto it |
+| `transport.js` | 8-line fetch-options builder | never — aiohttp's `session.request(json=...)` already covers it |
+| `auth-browser.js`, `auth-native.js` | browser-app / native-app OAuth variants | a Python web or desktop app, not a CLI |
+| `types.js`, `index.js` | TS types and barrel export | n/a (Python dicts; `pyrool/__init__.py` is the barrel) |
+
 ## Tests
 
 ```bash
