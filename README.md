@@ -138,6 +138,15 @@ Drive/structured live tests need, in addition to `PYROOL_LIVE=1`:
   uses it to create its own credential, roundtrip the drive, and
   revoke - so the drive tests need no manual setup beyond
   `PYROOL_LIVE=1`.
+
+  Audience caveat (verified live): an API-created credential's `url`
+  is the *external* files host (`https://<id>.files.rool.cloud/`) and
+  it is rejected on the machine-scoped `api.rool.dev` endpoint. The
+  external host serves `/rool-drive` only - `/space` is not real
+  there, so it cannot back the `/space` tests. For `/space` over DAV,
+  use an OAuth session (as the TS SDK's structured.js does and as the
+  search live tests do), or a machine-scoped credential from File
+  Access if yours offers one.
   4. Set `PYROOL_DRIVE_CREDENTIAL='<user>:<password>'` (basic) or the
      token alone with `PYROOL_DRIVE_AUTH_MODE=token` (preferred: a
      token is revocable and not your password).
