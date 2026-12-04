@@ -22,6 +22,10 @@ no third-party dependencies.
   project; read / write / list / move / delete with ETag concurrency).
 - `pyrool/structured.py` - /space collections & objects over the drive
   API (port of `structured.js`).
+- `pyrool/exec.py` + `Machine.exec()` / `Machine.exec_stream()` - run
+  commands on a machine, framed streaming output (port of `exec.js`).
+- `Machine.search()` / `Machine.search_all()` - machine-wide search
+  over conversations, files and objects (port of `search.js`).
 - `pyrool/problem.py` - `RoolProblem` (port of `problem.js`).
 
 ## Tests

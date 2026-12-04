@@ -60,6 +60,43 @@ class RoolMachine:
             self.exec_stream(command, stdin=stdin, timeout_ms=timeout_ms,
                              as_user_id=as_user_id))
 
+    SEARCH_TYPES = ("conversations", "files", "objects")
+
+    def search(self, query, types=None, limit=None, cursor=None):
+        """Search within this machine. Results reflect current readable
+        files, not a saved index. Returns
+        {"results": [...], "nextCursor": str | None, "incomplete": bool}.
+
+        Each result has {"path", "title", "snippet", "modifiedAt",
+        "score"} plus, for conversations, {"agentId", "conversationId",
+        and optional "turnId"}, or, for objects, {"collection"}. Omit
+        `types` to search every category. Continue a previous page by
+        passing the same query and types with the previous `cursor`."""
+        params = {"q": query}
+        if types:
+            for t in types:
+                if t not in self.SEARCH_TYPES:
+                    raise ValueError(f"unknown search type {t!r}")
+            params["types"] = ",".join(types)
+        if limit is not None:
+            params["limit"] = str(limit)
+        if cursor:
+            params["cursor"] = cursor
+        qs = urllib.parse.urlencode(params)
+        return self.client.request_json(f"{self.path}/search?{qs}")
+
+    def search_all(self, query, types=None, limit=100):
+        """Convenience on top of search(): yield every result page by
+        following nextCursor with the same query and types. (pyrool
+        extension; the TS SDK exposes only the paged call.)"""
+        cursor = None
+        while True:
+            page = self.search(query, types=types, limit=limit, cursor=cursor)
+            yield from page.get("results", [])
+            cursor = page.get("nextCursor")
+            if not cursor:
+                return
+
     def get_models(self) -> dict:
         """The models a prompt on this machine may use."""
         return self.client.request_json(f"{self.path}/models")
