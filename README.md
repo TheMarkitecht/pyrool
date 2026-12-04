@@ -28,7 +28,10 @@ no third-party dependencies.
   over conversations, files and objects (port of `search.js`).
 - `pyrool/email_access.py` - user-level allowlist of external senders
   for the machines' email addresses (port of `email-access.js`): list /
-  request_confirmation / remove. No watch() (needs the events API).
+  request_confirmation / remove / watch (via the events poller).
+- `pyrool/events.py` - long-polling event subscription (port of
+  `events.js`), live at `client.events.subscribe(listener)`; also powers
+  `EmailAccess.watch()`.
 - `pyrool/problem.py` - `RoolProblem` (port of `problem.js`).
 
 ## Tests
