@@ -10,11 +10,13 @@ without Node. Covers only what the porting projects need so far:
 - machine: machine summaries
 - agents: list / get / create / delete agents on a machine
 - files: WebDAV drive API (ported from mcp-cowork; see files.py docstring)
+- structured: /space collections & objects over the drive API (ported
+  from structured.js; see structured.py docstring)
 - conversations: agent conversation API - create/list/prompt/follow/cancel
   (ported from the SDK agents.js; see conversations.py docstring)
 
-Not ported (yet): structured data, exec, events, watchers, sharing,
-account management, machine images, email access, ACL. Extend along the same lines as needed.
+Not ported (yet): exec, events, watchers, sharing, account management,
+machine images, email access, ACL. Extend along the same lines as needed.
 """
 
 from .auth import (
@@ -27,6 +29,7 @@ from .auth import (
 from .problem import RoolProblem
 from . import conversations
 from . import files
+from . import structured
 from .client import RoolClient
 from .machine import MachineAgents, RoolMachine
 
@@ -40,6 +43,7 @@ __all__ = [
     "MachineAgents",
     "conversations",
     "files",
+    "structured",
     "RoolProblem",
     "normalize_url",
     "resolve_auth_url",
