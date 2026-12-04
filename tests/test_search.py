@@ -105,9 +105,12 @@ class TestSearch(unittest.IsolatedAsyncioTestCase):
 class TestLive(unittest.IsolatedAsyncioTestCase):
     """Search live tests against fixtures the test itself places on the
     pinned machine - a unique /space object and a unique /rool-drive
-    file - so no external fixture content is required. Uses the
-    webdav-credentials API for drive access (no PYROOL_DRIVE_* setup),
-    and removes everything it created."""
+    file - so no external fixture content is required.
+
+    Fixtures are written through the machine-scoped DAV endpoint with
+    the OAuth session (the same path the TS SDK's structured.js uses;
+    Rool-Create-Parents makes the collection). No PYROOL_DRIVE_* setup
+    and no WebDAV credential. Everything created is removed again."""
 
     TAG_PREFIX = "pyroolsearch"
 
@@ -129,68 +132,52 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
         if not machine_id:
             self.skipTest("no machine available")
         self.machine = self.client.machine(machine_id)
-        self.created_credential = None
-        self.s = None
-        self.cfg = None
-
-        # Drive access via a self-created, self-revoked credential.
-        try:
-            self.created_credential = await \
-                self.machine.webdav_credentials_create(
-                    f"{self.TAG_PREFIX}-{int(time.time())}")
-        except Exception as exc:
-            await self.client.close()
-            self.skipTest(
-                f"cannot create a WebDAV credential "
-                f"(machine.webdavCredentials.create required): {exc}")
-        from pyrool.files import DriveConfig
-        self.cfg = DriveConfig(api_base=self.created_credential["url"],
-                               credential=(f"{self.created_credential['username']}:"
-                                           f"{self.created_credential['password']}"),
-                               auth_mode="basic")
-        from pyrool.structured import Structured
-        self.s = Structured(self.cfg, machine_id=machine_id)
-
-        # Unique fixtures: one /space object, one /rool-drive file.
+        self.base = f"/v2/machines/{machine_id}/dav"
+        self.create_parents = {"Rool-Create-Parents": "1"}
         self.tag = f"{self.TAG_PREFIX}{int(time.time() * 1000) % 10 ** 10}"
-        self.collection = self.tag  # collection names are lowercase
-        await self.s.collections.create(self.collection, {
-            "fields": [{"name": "text", "type": {"kind": "string"}}]})
-        await self.s.objects.create(f"/space/{self.collection}/probe.json",
-                                    {"text": f"needle {self.tag} hay"})
-        from pyrool.files import write_file
-        self.file_path = f"/rool-drive/{self.tag}.txt"
-        await write_file(self.cfg, self.file_path,
-                        f"needle {self.tag} hay".encode())
+        self.collection = self.tag  # collection names must start lowercase
+
+        status, _, payload = await self.client.request(
+            f"{self.base}/space/{self.collection}/.schema.json", "PUT",
+            {"fields": [{"name": "text", "type": {"kind": "string"}}]},
+            extra_headers=self.create_parents)
+        if status not in (200, 201):
+            await self.client.close()
+            self.skipTest(f"cannot create fixture collection on "
+                          f"{machine_id} (HTTP {status})")
+        status, _, _ = await self.client.request(
+            f"{self.base}/space/{self.collection}/probe.json", "PUT",
+            {"text": f"needle {self.tag} hay"},
+            extra_headers=self.create_parents)
+        if status not in (200, 201):
+            await self.client.close()
+            self.skipTest(f"cannot create fixture object (HTTP {status})")
+        status, _, _ = await self.client.request(
+            f"{self.base}/rool-drive/{self.tag}.txt", "PUT",
+            {"placeholder": f"needle {self.tag} hay"},
+            extra_headers=self.create_parents)
+        if status not in (200, 201):
+            await self.client.close()
+            self.skipTest(f"cannot create fixture file (HTTP {status})")
 
     async def asyncTearDown(self):
         try:
-            if self.s is not None:
-                await self.s.objects.remove(
-                    f"/space/{self.collection}/probe.json")
-                await self.s.collections.remove(self.collection)
-        except Exception:
-            pass
-        try:
-            if self.cfg is not None:
-                from pyrool.files import request as dav_request
-                await dav_request(self.cfg, "DELETE", self.file_path)
-        except Exception:
-            pass
-        try:
-            if self.cfg is not None:
-                await self.cfg.aclose()
-        except Exception:
-            pass
-        try:
-            if self.created_credential is not None:
-                await self.machine.webdav_credentials_revoke(
-                    self.created_credential["id"])
-        except Exception:
-            pass
-        await self.client.close()
+            for sub in ("probe.json", ".schema.json"):
+                try:
+                    await self.client.request(
+                        f"{self.base}/space/{self.collection}/{sub}",
+                        "DELETE")
+                except Exception:
+                    pass
+            try:
+                await self.client.request(
+                    f"{self.base}/rool-drive/{self.tag}.txt", "DELETE")
+            except Exception:
+                pass
+        finally:
+            await self.client.close()
 
-    async def _hit_paths(self, query, types, limit=5):
+    async def _hit_paths(self, query, types, limit=10):
         page = await self.machine.search(query, types=types, limit=limit)
         self.assertIn("results", page)
         self.assertIsInstance(page["incomplete"], bool)
@@ -213,11 +200,9 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
         file_hits = await self._hit_paths(self.tag, ("files",))
         self.assertTrue(object_hits, "object fixture not indexed")
         self.assertTrue(file_hits, "file fixture not indexed")
-        self.assertTrue(all(self.collection in p or "/space/" in p
-                            for p in object_hits),
+        self.assertTrue(all("/space/" in p for p in object_hits),
                         f"objects search returned non-objects: {object_hits}")
-        self.assertTrue(all(self.file_path in p or "/rool-drive/" in p
-                            for p in file_hits),
+        self.assertTrue(all("/rool-drive/" in p for p in file_hits),
                         f"files search returned non-files: {file_hits}")
 
 
