@@ -120,7 +120,7 @@ class TestLiveWebdavCredentials(unittest.IsolatedAsyncioTestCase):
                                       f"{self.created['password']}"),
                           auth_mode="basic")
         try:
-            rel = f"pyrool-cred-test/{int(time.time())}.txt"
+            rel = f"pyrool-cred-test-{int(time.time())}.txt"
             payload = b"webdav credentials work"
             await write_file(cfg, rel, payload)
             self.assertEqual(await read_file(cfg, rel), payload)
