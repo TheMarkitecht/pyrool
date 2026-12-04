@@ -19,8 +19,9 @@ runs its deletes concurrently on the event loop instead of a thread pool.
 Documented deviations from the TypeScript SDK:
 - get_multiple() reads files sequentially instead of using the SDK's
   read-multiple multipart endpoint.
-- collections.list() always re-reads each .schema.json after listing
-  (no live watch cache; the TS version uses the tree cache when watching).
+- When a SyncedFiles watcher is supplied and watching, collections.list()
+  and objects.list() take their /space listing from the watcher's tree
+  (port of structured.js spaceEntries); without one they always PROPFIND.
 - machine_path_from_href accepts bare drive paths (external files endpoint)
   in addition to machine-scoped /v2/machines/<id>/dav/... hrefs.
 """
@@ -140,111 +141,22 @@ def object_from_file(entry: dict) -> dict:
             "body": parse_json_object(entry["body"], f"Object {entry['path']}")}
 
 
-# --- PROPFIND/XML parsing (ported from files.js) ---------------------------
+# --- PROPFIND/XML parsing ----------------------------------------------------
+#
+# These helpers originate in files.js and now live in pyrool.files (which
+# also owns the sync-collection watcher); imported here under the private
+# names this module has always used.
 
-def _xml_elements(xml: str, name: str) -> list[str]:
-    pattern = (r"<(?:[A-Za-z_][\w.-]*:)?" + name +
-               r"\b[^>]*>([\s\S]*?)</(?:[A-Za-z_][\w.-]*:)?" + name + ">")
-    return re.findall(pattern, xml, re.IGNORECASE)
-
-
-def _xml_self_closing(xml: str, name: str) -> bool:
-    return bool(re.search(
-        r"<(?:[A-Za-z_][\w.-]*:)?" + name + r"\b[^>]*/\s*>", xml,
-        re.IGNORECASE))
-
-
-def _required_xml_element(xml: str, name: str) -> str:
-    values = _xml_elements(xml, name)
-    if values:
-        return values[0]
-    if _xml_self_closing(xml, name):
-        return ""
-    raise ValueError(f"PROPFIND response has no DAV:{name}")
-
-
-def _required_xml_text(xml: str, name: str) -> str:
-    value = _xml_unescape(
-        re.sub(r"<[^>]*>", "", _required_xml_element(xml, name)))
-    if not value:
-        raise ValueError(f"PROPFIND response has empty DAV:{name}")
-    return value
-
-
-def _optional_xml_text(xml: str, name: str) -> str | None:
-    values = _xml_elements(xml, name)
-    if not values:
-        return None
-    return _xml_unescape(re.sub(r"<[^>]*>", "", values[0])) or None
-
-
-def _xml_unescape(value: str) -> str:
-    return (value.replace("&lt;", "<").replace("&gt;", ">")
-            .replace("&quot;", '"').replace("&apos;", "'")
-            .replace("&amp;", "&"))
-
-
-def machine_path_from_href(href: str, machine_id: str | None) -> str | None:
-    """Port of files.js machinePathFromHref: /v2/machines/<id>/dav/<path>
-    for machine-scoped endpoints; a bare /space|/rool-drive/... path for
-    the external files endpoint (documented extension)."""
-    parsed = urllib.parse.urlsplit(href)
-    encoded_parts = parsed.path.split("/")
-    if encoded_parts and encoded_parts[0] == "":
-        encoded_parts = encoded_parts[1:]
-    if encoded_parts and encoded_parts[-1] == "":
-        encoded_parts.pop()
-    parts = [urllib.parse.unquote(p) for p in encoded_parts]
-    if machine_id and len(parts) >= 4 and parts[0] == "v2" \
-            and parts[1] == "machines" and parts[2] == machine_id \
-            and parts[3] == "dav":
-        parts = parts[4:]
-    path_parts = parts
-    if not path_parts:
-        return None
-    if path_parts[0] not in ("space", "rool-drive"):
-        raise ValueError(f"PROPFIND returned an unsupported machine path: {href}")
-    for part in path_parts:
-        if not part or part in (".", "..") or "/" in part:
-            raise ValueError(f"PROPFIND returned an invalid machine path: {href}")
-    return "/" + "/".join(path_parts)
-
-
-def parse_propfind(xml: str, machine_id: str | None = None) -> list[dict]:
-    """Parse a 207 multistatus into file entries (ported from
-    fileInfoFromResponse)."""
-    entries = []
-    for response_xml in _xml_elements(xml, "response"):
-        try:
-            href = _required_xml_text(response_xml, "href")
-            path = machine_path_from_href(href, machine_id)
-        except ValueError:
-            continue
-        if not path:
-            continue
-        base = {
-            "path": path,
-            "name": _required_xml_text(response_xml, "displayname"),
-            "etag": _required_xml_text(response_xml, "getetag"),
-            "createdAt": _required_xml_text(response_xml, "creationdate"),
-            "lastModified": _required_xml_text(response_xml, "getlastmodified"),
-            "ownerId": _optional_xml_text(response_xml, "owner-id"),
-        }
-        if _xml_elements(response_xml, "resourcetype") and \
-                re.search(r"<(?:[\w.-]+:)?collection\b", response_xml):
-            base["kind"] = "directory"
-        else:
-            raw_size = _required_xml_text(response_xml, "getcontentlength")
-            try:
-                size = int(raw_size)
-            except ValueError:
-                raise ValueError(
-                    f"PROPFIND returned invalid size {raw_size} for {path}")
-            base.update({"kind": "file", "size": size,
-                         "contentType":
-                             _required_xml_text(response_xml, "getcontenttype")})
-        entries.append(base)
-    return entries
+from .files import (
+    machine_path_from_href,
+    parse_propfind,
+    required_xml_element as _required_xml_element,
+    required_xml_text as _required_xml_text,
+    optional_xml_text as _optional_xml_text,
+    xml_elements as _xml_elements,
+    xml_self_closing as _xml_self_closing,
+    xml_unescape as _xml_unescape,
+)
 
 
 # --- the structured API -----------------------------------------------------
@@ -252,11 +164,23 @@ def parse_propfind(xml: str, machine_id: str | None = None) -> list[dict]:
 class Structured:
     """Collections and objects on /space, over the WebDAV drive API."""
 
-    def __init__(self, cfg: DriveConfig, machine_id: str | None = None):
+    def __init__(self, cfg: DriveConfig, machine_id: str | None = None,
+                 sync: "files.SyncedFiles | None" = None):
         self.cfg = cfg
         self.machine_id = machine_id
+        # Optional drive watcher (port of structured.js's use of the files
+        # tree): when a SyncedFiles is supplied and watching, /space
+        # listings come from the local tree instead of a fresh PROPFIND.
+        self.sync = sync
         self.collections = _Collections(self)
         self.objects = _Objects(self)
+
+    async def _space_entries(self) -> list[dict]:
+        """Port of structured.js spaceEntries: the sync tree when watching,
+        a recursive PROPFIND otherwise."""
+        if self.sync is not None and self.sync.is_watching:
+            return self.sync.tree.list("/space", recursive=True)
+        return await self._propfind("/space", "infinity")
 
     # -- DAV primitives ------------------------------------------------------
 
@@ -355,7 +279,7 @@ class _Collections:
         self.s = structured
 
     async def list(self) -> list[dict]:
-        entries = await self.s._propfind("/space", "infinity")
+        entries = await self.s._space_entries()
         schema_paths = [e["path"] for e in entries
                         if e["kind"] == "file"
                         and collection_name_from_schema_path(e["path"])]
@@ -395,7 +319,7 @@ class _Objects:
     async def list(self, collection: str | None = None) -> list[str]:
         if collection is not None:
             validate_collection_name(collection)
-        entries = await self.s._propfind("/space", "infinity")
+        entries = await self.s._space_entries()
         out = []
         for entry in entries:
             parsed = parse_object_path(entry["path"])

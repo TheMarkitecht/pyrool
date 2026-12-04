@@ -13,6 +13,10 @@ without Node. Covers only what the porting projects need so far:
   (ported from the SDK agents.js)
 - exec: run commands on a machine (framed stream, port of exec.js)
 - files: WebDAV drive API (ported from mcp-cowork; see files.py docstring)
+- files watching: SyncedFiles keeps a local tree in step with the drive
+  via long-polling sync-collection REPORTs (port of files.js
+  SyncedMachineFiles); structured.Structured accepts one as `sync=` and
+  then lists /space from the tree, like structured.js spaceEntries
 - structured: /space collections & objects over the drive API (ported
   from structured.js; see structured.py docstring)
 - email_access: user-level allowlist of external senders for the
@@ -42,7 +46,7 @@ from . import events
 from . import structured
 from .client import RoolClient
 from .email_access import EmailAccess
-from .files import DriveConfig
+from .files import DriveConfig, SyncedFiles
 from .machine import MachineAgents, RoolMachine
 from .structured import Structured
 
@@ -56,6 +60,7 @@ __all__ = [
     "MachineAgents",
     "Structured",
     "DriveConfig",
+    "SyncedFiles",
     "EmailAccess",
     "conversations",
     "exec",

@@ -27,9 +27,16 @@ are no threads anywhere in the package.
 - `pyrool/exec.py` + `Machine.exec()` / `Machine.exec_stream()` - run
   commands on a machine, framed streaming output (port of `exec.js`).
 - `pyrool/files.py` - WebDAV drive API (ported from the mcp-cowork
-  project; read / write / list / move / delete with ETag concurrency).
+  project; read / write / list / move / delete with ETag concurrency),
+  plus the drive watcher: `SyncedFiles(cfg, machine_id)` long-polls
+  sync-collection REPORTs (`Prefer: wait=30`), keeps a `SyncedFileTree`
+  in step, and emits `{reset, changed, deleted}` change sets to tree
+  subscribers; invalid tokens resync, errors back off 250ms to 5s (60s
+  for auth failures).
 - `pyrool/structured.py` - /space collections & objects over the drive
-  API (port of `structured.js`).
+  API (port of `structured.js`). Pass a watching `SyncedFiles` as
+  `Structured(..., sync=...)` and /space listings come from the tree,
+  like the SDK's `spaceEntries`.
 - `pyrool/email_access.py` - user-level allowlist of external senders
   for the machines' email addresses (port of `email-access.js`): list /
   request_confirmation / remove / watch (via the events poller).
