@@ -40,6 +40,12 @@ are no threads anywhere in the package.
 - `pyrool/email_access.py` - user-level allowlist of external senders
   for the machines' email addresses (port of `email-access.js`): list /
   request_confirmation / remove / watch (via the events poller).
+- `pyrool/acl.py` - `client.acl.get()` - the signed-in user's capability
+  matrix (GET /v2/acl, port of `acl.js` get()): global / per-account /
+  per-machine actions. Read-only pre-checks for scripts ("may I exec on
+  this machine?"); not a sharing API. The SDK's `watch()` variant is
+  deliberately omitted (a WatchedValue cache; scripts just re-call
+  `get()` - see the watched-value assessment in the chat log).
 - `pyrool/events.py` - long-polling event subscription (port of
   `events.js`), live at `client.events.subscribe(listener)`; also powers
   `EmailAccess.watch()`. One poll task per subscription; `subscribe()`
