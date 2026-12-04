@@ -9,9 +9,10 @@ without Node. Covers only what the porting projects need so far:
 - client: authenticated JSON requests against https://api.rool.dev
 - machine: machine summaries
 - agents: list / get / create / delete agents on a machine
+- files: WebDAV drive API (ported from mcp-cowork; see files.py docstring)
 
-Not ported (yet): conversations, files, structured data, exec, events,
-watchers, WebDAV, sharing. Extend along the same lines as needed.
+Not ported (yet): conversations, structured data, exec, events,
+watchers, sharing. Extend along the same lines as needed.
 """
 
 from .auth import (
@@ -22,6 +23,7 @@ from .auth import (
     resolve_credentials_path,
 )
 from .problem import RoolProblem
+from . import files
 from .client import RoolClient
 from .machine import MachineAgents, RoolMachine
 
@@ -33,9 +35,11 @@ __all__ = [
     "RoolClient",
     "RoolMachine",
     "MachineAgents",
+    "files",
     "RoolProblem",
     "normalize_url",
     "resolve_auth_url",
     "resolve_credentials_path",
     "__version__",
 ]
+
