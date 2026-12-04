@@ -5,7 +5,7 @@ merge, PROPFIND parsing against canned XML) — no fake DAV server, per the
 owner rule that drive semantics are verified only against the real
 endpoint.
 Live (PYROOL_LIVE=1): full roundtrip against the machine-scoped DAV
-endpoint (PYROOL_LIVE_MACHINE required).
+endpoint (PYROOL_TEST_MACHINE pinned, or PYROOL_DRIVE_BASE given).
 """
 
 import os
@@ -192,21 +192,30 @@ class TestMachinePathFromHref(unittest.TestCase):
 
 @unittest.skipUnless(
     os.environ.get("PYROOL_LIVE") == "1"
-    and os.environ.get("PYROOL_DRIVE_BASE")
     and os.environ.get("PYROOL_DRIVE_CREDENTIAL")
-    and os.environ.get("PYROOL_LIVE_MACHINE"),
-    "live tests need PYROOL_LIVE=1 plus a machine-scoped "
-    "drive credential (PYROOL_LIVE_MACHINE, "
-    "PYROOL_DRIVE_BASE, PYROOL_DRIVE_CREDENTIAL)")
+    and (os.environ.get("PYROOL_DRIVE_BASE")
+         or os.environ.get("PYROOL_TEST_MACHINE")),
+    "live tests need PYROOL_LIVE=1, PYROOL_DRIVE_CREDENTIAL, and "
+    "PYROOL_DRIVE_BASE or PYROOL_TEST_MACHINE (the endpoint is derived "
+    "from the machine id when PYROOL_DRIVE_BASE is absent)")
 class TestLive(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         from pyrool.files import DriveConfig
+        machine_id = os.environ.get("PYROOL_TEST_MACHINE", "")
+        base = os.environ.get("PYROOL_DRIVE_BASE")
+        if not base:
+            base = ("https://api.rool.dev/v2/machines/"
+                    f"{machine_id}/dav/")
+        elif machine_id and machine_id not in base:
+            raise AssertionError(
+                f"PYROOL_DRIVE_BASE {base} does not match pinned machine "
+                f"{machine_id} - ids are case-sensitive")
         cls.s = Structured(DriveConfig(
-            api_base=os.environ["PYROOL_DRIVE_BASE"],
+            api_base=base,
             credential=os.environ["PYROOL_DRIVE_CREDENTIAL"],
             auth_mode=os.environ.get("PYROOL_DRIVE_AUTH_MODE", "basic")),
-            machine_id=os.environ["PYROOL_LIVE_MACHINE"])
+            machine_id=machine_id)
 
     async def asyncTearDown(self):
         await self.s.cfg.aclose()

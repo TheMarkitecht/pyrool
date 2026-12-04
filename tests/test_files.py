@@ -136,14 +136,25 @@ class TestEtag(unittest.TestCase):
 
 @unittest.skipUnless(
     os.environ.get("PYROOL_LIVE") == "1"
-    and os.environ.get("PYROOL_DRIVE_BASE")
-    and os.environ.get("PYROOL_DRIVE_CREDENTIAL"),
-    "live drive tests need PYROOL_LIVE=1 plus credentials "
-    "(PYROOL_DRIVE_BASE, PYROOL_DRIVE_CREDENTIAL)")
+    and os.environ.get("PYROOL_DRIVE_CREDENTIAL")
+    and (os.environ.get("PYROOL_DRIVE_BASE")
+         or os.environ.get("PYROOL_TEST_MACHINE")),
+    "live drive tests need PYROOL_LIVE=1, PYROOL_DRIVE_CREDENTIAL, and "
+    "PYROOL_DRIVE_BASE or PYROOL_TEST_MACHINE (the endpoint is derived "
+    "from the machine id when PYROOL_DRIVE_BASE is absent)")
 class TestLive(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        machine_id = os.environ.get("PYROOL_TEST_MACHINE", "")
+        base = os.environ.get("PYROOL_DRIVE_BASE")
+        if not base:
+            base = ("https://api.rool.dev/v2/machines/"
+                    f"{machine_id}/dav/")
+        elif machine_id and machine_id not in base:
+            raise AssertionError(
+                f"PYROOL_DRIVE_BASE {base} does not match pinned machine "
+                f"{machine_id} - ids are case-sensitive")
         self.cfg = DriveConfig(
-            api_base=os.environ["PYROOL_DRIVE_BASE"],
+            api_base=base,
             credential=os.environ["PYROOL_DRIVE_CREDENTIAL"],
             auth_mode=os.environ.get("PYROOL_DRIVE_AUTH_MODE", "basic"))
 
@@ -160,9 +171,9 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
         # requires a machine-scoped PYROOL_DRIVE_BASE (the external files
         # host does not serve sync-collection REPORTs)
         from pyrool.files import SyncedFiles
-        machine_id = os.environ.get("PYROOL_LIVE_MACHINE", "")
+        machine_id = os.environ.get("PYROOL_TEST_MACHINE", "")
         if not machine_id:
-            self.skipTest("PYROOL_LIVE_MACHINE not set")
+            self.skipTest("PYROOL_TEST_MACHINE not set")
         sync = SyncedFiles(self.cfg, machine_id)
         await sync.watch()
         try:

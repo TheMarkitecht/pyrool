@@ -114,21 +114,25 @@ file. The sign-in URL is printed to stderr either way.
 
 Drive/structured live tests need, in addition to `PYROOL_LIVE=1`:
 
-- `PYROOL_DRIVE_BASE` - drive endpoint (see below). MUST be the
-  machine-scoped endpoint `https://api.rool.app/v2/machines/<id>/dav/`:
-  the `/space` tests and the watcher's sync-collection REPORT only work
-  there, not on `*.files.rool.cloud`.
 - `PYROOL_DRIVE_CREDENTIAL` - `user:password` (basic) or bearer token.
   Create it in machine settings → File Access.
 - `PYROOL_DRIVE_AUTH_MODE` - `basic` (default) or `token`
-- `PYROOL_LIVE_MACHINE` - machine id, for the structured tests and the
-  watcher's initial-sync test (falls back to `PYROOL_TEST_MACHINE`)
+- `PYROOL_DRIVE_BASE` - *optional* drive endpoint override. When absent,
+  it is derived from the pinned machine id as
+  `https://api.rool.dev/v2/machines/<id>/dav/`. When set, it MUST be the
+  machine-scoped endpoint `https://api.rool.dev/v2/machines/<id>/dav/`:
+  the `/space` tests and the watcher's sync-collection REPORT only work
+  there, not on `*.files.rool.cloud`. The suite asserts that the pinned
+  machine id appears in an explicitly-set base (ids are case-sensitive).
+
+`PYROOL_TEST_MACHINE` is the single machine pin for all live tests; it
+does double duty as the endpoint derivation source. There are no other
+machine-id variables.
 
 One command line for the whole live suite against one machine:
 
 ```bash
-PYROOL_LIVE=1 PYROOL_TEST_MACHINE=machineid PYROOL_LIVE_MACHINE=machineid \
-PYROOL_DRIVE_BASE=https://api.rool.app/v2/machines/machineid/dav/ \
+PYROOL_LIVE=1 PYROOL_TEST_MACHINE=pinnedid \
 PYROOL_DRIVE_CREDENTIAL='<user>:<password>' PYROOL_DRIVE_AUTH_MODE=basic \
 python3 -m unittest discover -s tests -v
 ```
