@@ -121,17 +121,22 @@ class RoolClient:
         return headers
 
     def stream_request(self, path: str, accept: str,
-                       timeout: float = 60.0, allow: tuple = ()):
-        """Live streaming GET (for NDJSON run-event streams). Returns the
-        open urllib response; the caller must close it. Statuses listed in
-        `allow` are returned to the caller instead of raising. The socket
-        timeout applies to each read, which acts as a stall timeout. Raises
-        RoolProblem for other non-2xx responses."""
+                       timeout: float = 60.0, allow: tuple = (),
+                       method: str = "GET", body: bytes | None = None,
+                       content_type: str = "application/json"):
+        """Live streaming request (for NDJSON run-event streams and exec).
+        Returns the open urllib response; the caller must close it. Statuses
+        listed in `allow` are returned to the caller instead of raising. The
+        socket timeout applies to each read, which acts as a stall timeout.
+        Raises RoolProblem for other non-2xx responses."""
         tokens = self.get_tokens() if self.get_tokens else None
         headers = self._headers(accept)
+        if body is not None:
+            headers["Content-Type"] = content_type
         url = f"{self.api_url}{path}"
         for retry in range(ROUTE_CHANGE_MAX_RETRIES + 1):
-            request = urllib.request.Request(url, headers=headers, method="GET")
+            request = urllib.request.Request(
+                url, headers=headers, method=method, data=body)
             try:
                 response = urllib.request.urlopen(request, timeout=timeout)
                 status, response_headers = response.status, response.headers

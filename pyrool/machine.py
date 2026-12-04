@@ -32,6 +32,34 @@ class RoolMachine:
         """The machine summary."""
         return self.client.request_json(self.path)
 
+    def exec_stream(self, command, stdin=None, timeout_ms=None,
+                    as_user_id=None):
+        """Run a command and receive its output as it is produced, as
+        bytes; the last event is its exit (see pyrool.exec)."""
+        from . import exec as exec_module
+        body = {"command": command}
+        if stdin is not None:
+            body["stdin"] = stdin
+        if timeout_ms is not None:
+            body["timeoutMs"] = timeout_ms
+        if as_user_id is not None:
+            body["asUserId"] = as_user_id
+        response = self.client.stream_request(
+            f"{self.path}/exec", exec_module.EXEC_ACCEPT, method="POST",
+            body=json.dumps(body).encode("utf-8"))
+        try:
+            yield from exec_module.read_exec_stream(response)
+        finally:
+            response.close()
+
+    def exec(self, command, stdin=None, timeout_ms=None, as_user_id=None):
+        """Run a command as the authenticated member and collect its
+        output as text: {"exitCode", "stdout", "stderr", "durationMs"}."""
+        from . import exec as exec_module
+        return exec_module.collect_exec(
+            self.exec_stream(command, stdin=stdin, timeout_ms=timeout_ms,
+                             as_user_id=as_user_id))
+
     def get_models(self) -> dict:
         """The models a prompt on this machine may use."""
         return self.client.request_json(f"{self.path}/models")
