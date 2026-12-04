@@ -98,7 +98,8 @@ class RoolMachine:
                 return
 
     def get_models(self) -> dict:
-        """The models a prompt on this machine may use."""
+        """The models a prompt on this machine may use; refetch on a
+        providers_changed event (see pyrool.events)."""
         return self.client.request_json(f"{self.path}/models")
 
 

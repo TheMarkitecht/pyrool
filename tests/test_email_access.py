@@ -6,6 +6,7 @@ Live: skipped unless PYROOL_LIVE=1.
 
 import os
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -123,3 +124,94 @@ class TestLive(unittest.TestCase):
             self.assertIn("id", address)
             self.assertIn("email", address)
             self.assertIn("confirmedAt", address)
+
+
+class TestWatch(unittest.TestCase):
+    """watch() driven by the real events poller against a fake server."""
+
+    @classmethod
+    def setUpClass(cls):
+        import json
+        cls.json = json
+        cls.session = {"user": {"id": "u1"}, "syncToken": "w1",
+                       "machines": []}
+        cls.addresses_v1 = [{"id": "ea1", "email": "a@example.com",
+                             "createdAt": "c", "confirmedAt": None,
+                             "expiresAt": None}]
+        cls.addresses_v2 = [{"id": "ea1", "email": "a@example.com",
+                             "createdAt": "c", "confirmedAt": "x",
+                             "expiresAt": None}]
+        cls.poll_count = 0
+
+        class Handler(BaseHTTPRequestHandler):
+            def _json_reply(self, status, value):
+                payload = json.dumps(value).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                path = self.path
+                if path.startswith("/v2/session"):
+                    self._json_reply(200, cls.session)
+                elif path.startswith("/v2/events?"):
+                    cls.poll_count += 1
+                    if cls.poll_count == 1:
+                        self._json_reply(200, {
+                            "syncToken": "w2",
+                            "events": [{"type": "email_access_changed",
+                                        "timestamp": 1}]})
+                    else:
+                        time.sleep(0.2)
+                        self._json_reply(200,
+                                         {"syncToken": "w2", "events": []})
+                elif path.startswith("/v2/me/email-access"):
+                    payload = (cls.addresses_v1 if cls.poll_count == 0
+                               else cls.addresses_v2)
+                    self._json_reply(200, {"addresses": payload})
+                else:
+                    self._json_reply(404, {"title": "nf"})
+
+            def log_message(self, *args):
+                pass
+
+        cls.server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.client = RoolClient(
+            get_tokens=lambda: {"accessToken": "tok"},
+            api_url=f"http://127.0.0.1:{cls.server.server_address[1]}",
+            app_name="test")
+        cls.access = EmailAccess(cls.client)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def test_watch_delivers_loading_then_updates_on_event(self):
+        views = []
+        got_final = threading.Event()
+
+        def listener(view):
+            views.append(view)
+            if view["addresses"] and view["addresses"][0].get("confirmedAt"):
+                got_final.set()
+
+        unwatch = self.access.watch(listener)
+        try:
+            # first synchronous deliveries: loading=True, then loaded v1
+            self.assertFalse(views[0]["addresses"])
+            self.assertTrue(views[0]["loading"])
+            self.assertTrue(views[1]["addresses"])
+            self.assertFalse(views[1]["loading"])
+            # the event triggers a refresh that sees v2
+            self.assertTrue(got_final.wait(10), "no refreshed view")
+            self.assertEqual(views[-1]["addresses"], self.addresses_v2)
+            self.assertIsNone(views[-1]["error"])
+        finally:
+            unwatch()
+        deadline = time.time() + 2
+        while time.time() < deadline and self.client.events._thread:
+            time.sleep(0.05)
+        self.assertIsNone(self.client.events._thread)
