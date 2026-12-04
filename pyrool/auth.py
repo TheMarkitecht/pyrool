@@ -4,24 +4,28 @@ Sign-in opens the Rool hosted login in a browser, which redirects back to a
 one-shot local HTTP server with the tokens in the URL fragment. Tokens are
 stored (and refreshed) in the same file the Node SDK uses, so the two can
 share a session.
+
+asyncio port: login() and the token refresh are async; the local callback
+server is an asyncio server on the caller's event loop. get_tokens() is
+async (it may need to refresh) and works directly as RoolClient's
+get_tokens callable.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
 import os
 import re
 import secrets
-import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import webbrowser
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import aiohttp
 
 DEFAULT_API_URL = "https://api.rool.dev"
 REFRESH_BUFFER_MS = 5 * 60 * 1000
@@ -116,7 +120,7 @@ def is_stored_credentials(value: object) -> bool:
 
 
 class NodeAuth:
-    """Browser sign-in with a local callback server, plus token refresh."""
+    """Browser sign-in with a local asyncio callback server, plus token refresh."""
 
     def __init__(self, config: dict | None = None):
         config = config or {}
@@ -132,22 +136,23 @@ class NodeAuth:
     def is_authenticated(self) -> bool:
         return self._read_credentials() is not None
 
-    def get_tokens(self) -> dict | None:
+    async def get_tokens(self) -> dict | None:
         """{'accessToken': str, 'roolToken': str}, or None when signed out."""
         creds = self._read_credentials()
         if creds is None:
             return None
         if creds["expires_at"] <= time.time() * 1000 + REFRESH_BUFFER_MS:
-            creds = self._refresh(creds)
+            creds = await self._refresh(creds)
         return {
             "accessToken": creds["access_token"],
             "roolToken": creds.get("rool_token") or "",
         }
 
-    def login(self, app_name: str, params: dict | None = None) -> None:
+    async def login(self, app_name: str, params: dict | None = None) -> None:
         """Open hosted sign-in in a browser and wait for the local callback."""
         state = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
         server = _LoginCallbackServer(state, self.login_timeout_ms / 1000.0)
+        await server.start()
         try:
             port = server.port
             query = dict(params or {})
@@ -168,10 +173,10 @@ class NodeAuth:
                 + urllib.parse.urlencode(query)
             )
             self._open_url(login_url)
-            credentials = server.wait()
+            credentials = await server.wait()
             self._write_credentials(credentials)
         finally:
-            server.close()
+            await server.close()
 
     def logout(self) -> None:
         try:
@@ -181,24 +186,16 @@ class NodeAuth:
 
     # -- internals ----------------------------------------------------------
 
-    def _refresh(self, creds: dict) -> dict:
-        body = json.dumps(
-            {
-                "refresh_token": creds["refresh_token"],
-                "rool_token": creds.get("rool_token"),
-            }
-        ).encode()
-        request = urllib.request.Request(
-            f"{self.auth_url}/refresh",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                status, payload = response.status, response.read()
-        except urllib.error.HTTPError as error:
-            status, payload = error.code, error.read()
+    async def _refresh(self, creds: dict) -> dict:
+        async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=30)) as session:
+            async with session.post(
+                    f"{self.auth_url}/refresh",
+                    json={
+                        "refresh_token": creds["refresh_token"],
+                        "rool_token": creds.get("rool_token"),
+                    }) as response:
+                status, payload = response.status, await response.read()
         if status in (400, 401):
             self.logout()
             raise NodeAuthLoginRequiredError(
@@ -266,99 +263,125 @@ class NodeAuth:
 
 
 class _LoginCallbackServer:
-    """One-shot local HTTP server that receives the hosted sign-in callback."""
+    """One-shot local asyncio server that receives the hosted sign-in callback."""
 
     def __init__(self, expected_state: str, timeout_seconds: float):
         self._expected_state = expected_state
         self._timeout = timeout_seconds
-        self._event = threading.Event()
         self._result: dict | None = None
         self._error: BaseException | None = None
+        self._done = asyncio.Event()
+        self._server: asyncio.AbstractServer | None = None
 
-        outer = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *args):  # silence request logging
-                pass
-
-            def _send(self, status: int, body: str, content_type: str = "text/plain; charset=utf-8"):
-                payload = body.encode()
-                self.send_response(status)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def do_GET(self):
-                if urllib.parse.urlsplit(self.path).path == "/":
-                    self._send(200, CALLBACK_PAGE, "text/html; charset=utf-8")
-                    return
-                self._send(404, "not found")
-
-            def do_POST(self):
-                if urllib.parse.urlsplit(self.path).path != "/callback":
-                    self._send(404, "not found")
-                    return
-                length = int(self.headers.get("Content-Length") or 0)
-                if length > MAX_CALLBACK_BODY_BYTES:
-                    outer._fail(RuntimeError("The authentication response is too large"))
-                    self._send(413, "too large")
-                    return
-                body = self.rfile.read(length).decode()
-                params = dict(urllib.parse.parse_qsl(body, keep_blank_values=True))
-                if params.get("state") != outer._expected_state:
-                    outer._fail(RuntimeError("Node authentication state mismatch"))
-                    self._send(400, "Invalid authentication state")
-                    return
-                access_token = params.get("id_token")
-                refresh_token = params.get("refresh_token")
-                rool_token = params.get("rool_token")
-                try:
-                    expires_in = float(params.get("expires_in", ""))
-                except ValueError:
-                    expires_in = 0.0
-                if not access_token or not refresh_token or expires_in <= 0:
-                    outer._fail(RuntimeError("The Node authentication response is invalid"))
-                    self._send(400, "Invalid authentication response")
-                    return
-                self._send(200, "Authentication complete. You can close this window.")
-                outer._succeed(
-                    {
-                        "access_token": access_token,
-                        "refresh_token": refresh_token,
-                        "rool_token": rool_token,
-                        "expires_at": time.time() * 1000 + expires_in * 1000,
-                    }
-                )
-
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self._server.daemon_threads = True
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-
-    def _succeed(self, credentials: dict) -> None:
-        if not self._event.is_set():
-            self._result = credentials
-            self._event.set()
-
-    def _fail(self, error: BaseException) -> None:
-        if not self._event.is_set():
-            self._error = error
-            self._event.set()
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
 
     @property
     def port(self) -> int:
-        return self._server.server_address[1]
+        return self._server.sockets[0].getsockname()[1]
 
-    def wait(self) -> dict:
-        if not self._event.wait(timeout=max(self._timeout, 1.0)):
-            raise RuntimeError("Node authentication timed out")
+    def _succeed(self, credentials: dict) -> None:
+        if not self._done.is_set():
+            self._result = credentials
+            self._done.set()
+
+    def _fail(self, error: BaseException) -> None:
+        if not self._done.is_set():
+            self._error = error
+            self._done.set()
+
+    async def wait(self) -> dict:
+        try:
+            await asyncio.wait_for(self._done.wait(),
+                                   timeout=max(self._timeout, 1.0))
+        except asyncio.TimeoutError:
+            raise RuntimeError("Node authentication timed out") from None
         if self._error is not None:
             raise self._error
         assert self._result is not None
         return self._result
 
-    def close(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
+    async def close(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
 
+    async def _send(self, writer: asyncio.StreamWriter, status: int,
+                    body: str, content_type: str = "text/plain; charset=utf-8") -> None:
+        payload = body.encode()
+        writer.write(
+            (f"HTTP/1.1 {status} X\r\n"
+             f"Content-Type: {content_type}\r\n"
+             f"Content-Length: {len(payload)}\r\n"
+             "Connection: close\r\n\r\n").encode() + payload)
+        await writer.drain()
+
+    async def _handle(self, reader: asyncio.StreamReader,
+                      writer: asyncio.StreamWriter) -> None:
+        try:
+            request_line = await reader.readline()
+            if not request_line:
+                return
+            parts = request_line.decode().split(" ")
+            if len(parts) < 2:
+                return
+            method, path = parts[0], parts[1]
+            headers: dict[str, str] = {}
+            while True:
+                line = await reader.readline()
+                if line in (b"\r\n", b"\n", b""):
+                    break
+                name, _, value = line.decode().partition(":")
+                headers[name.strip().lower()] = value.strip()
+            length = int(headers.get("content-length") or 0)
+            if length > MAX_CALLBACK_BODY_BYTES:
+                self._fail(RuntimeError("The authentication response is too large"))
+                await self._send(writer, 413, "too large")
+                return
+            body = (await reader.readexactly(length)).decode() if length else ""
+
+            if method == "GET":
+                if urllib.parse.urlsplit(path).path == "/":
+                    await self._send(writer, 200, CALLBACK_PAGE,
+                                     "text/html; charset=utf-8")
+                else:
+                    await self._send(writer, 404, "not found")
+                return
+            if method != "POST" or \
+                    urllib.parse.urlsplit(path).path != "/callback":
+                await self._send(writer, 404, "not found")
+                return
+
+            params = dict(urllib.parse.parse_qsl(body, keep_blank_values=True))
+            if params.get("state") != self._expected_state:
+                self._fail(RuntimeError("Node authentication state mismatch"))
+                await self._send(writer, 400, "Invalid authentication state")
+                return
+            access_token = params.get("id_token")
+            refresh_token = params.get("refresh_token")
+            rool_token = params.get("rool_token")
+            try:
+                expires_in = float(params.get("expires_in", ""))
+            except ValueError:
+                expires_in = 0.0
+            if not access_token or not refresh_token or expires_in <= 0:
+                self._fail(RuntimeError("The Node authentication response is invalid"))
+                await self._send(writer, 400, "Invalid authentication response")
+                return
+            await self._send(writer, 200,
+                             "Authentication complete. You can close this window.")
+            self._succeed(
+                {
+                    "access_token": access_token,
+                    "refresh_token": refresh_token,
+                    "rool_token": rool_token,
+                    "expires_at": time.time() * 1000 + expires_in * 1000,
+                }
+            )
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass  # browser went away; sign-in can still complete later
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass

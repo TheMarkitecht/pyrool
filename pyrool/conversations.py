@@ -6,14 +6,15 @@ follow (NDJSON run-event stream) and cancel.
 
 Deliberate differences from the TypeScript SDK (documented, not silent):
 - follow() streams lines from the HTTP response; the stall timeout is
-  enforced with the socket timeout (TimeoutError on stall) instead of a
-  reader race.
+  enforced with the sock-read timeout (TimeoutError on stall) instead of
+  a reader race. The per-event callback may be sync or async.
 - watch()/live listeners (transport.subscribeEvents) are not ported; use
   follow() for run updates.
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import urllib.parse
@@ -79,85 +80,86 @@ class Conversations:
 
     # --- metadata ---
 
-    def list(self) -> list[dict]:
+    async def list(self) -> list[dict]:
         """Summaries: [{'id', 'name', 'visibility', 'createdAt', ...}, ...]."""
-        collection = self.machine.client.request_json(self._base)
+        collection = await self.machine.client.request_json(self._base)
         return [
             {"id": cid, **(meta or {})}
             for cid, meta in (collection.get("conversations") or {}).items()
         ]
 
-    def get(self, conversation_id: str) -> dict | None:
+    async def get(self, conversation_id: str) -> dict | None:
         """Full state (metadata + turns), or None when it does not exist."""
-        status, _headers, payload = self.machine.client.request(self._path(conversation_id))
+        status, _headers, payload = await self.machine.client.request(self._path(conversation_id))
         if status == 404:
             return None
         if status < 200 or status >= 300:
             throw_problem(payload, status)
         metadata = json.loads(payload.decode()) if payload else {}
-        update = self.machine.client.request_json(f"{self._path(conversation_id)}/turns")
+        update = await self.machine.client.request_json(f"{self._path(conversation_id)}/turns")
         return {**metadata, "isRunning": update.get("isRunning", False),
                 "turns": update.get("turns", [])}
 
-    def list_turns(self, conversation_id: str, after: str | None = None) -> list[dict]:
+    async def list_turns(self, conversation_id: str, after: str | None = None) -> list[dict]:
         """Turn history; `after` (a turn id) returns only later turns."""
         query = f"?after={urllib.parse.quote(after, safe='')}" if after else ""
-        return self.machine.client.request_json(
-            f"{self._path(conversation_id)}/turns{query}").get("turns", [])
+        result = await self.machine.client.request_json(
+            f"{self._path(conversation_id)}/turns{query}")
+        return result.get("turns", [])
 
-    def replace(self, conversation_id: str, metadata: dict) -> dict:
+    async def replace(self, conversation_id: str, metadata: dict) -> dict:
         """Create or rewrite the metadata. PUT semantics."""
         _validate_metadata(metadata)
-        return self.machine.client.request_json(
+        return await self.machine.client.request_json(
             self._path(conversation_id), method="PUT", body=metadata)
 
-    def create(self, conversation_id: str | None = None, name: str | None = None,
+    async def create(self, conversation_id: str | None = None, name: str | None = None,
                visibility: str = "private") -> dict:
         """Create a conversation (id defaults to a random UUID)."""
         conversation_id = conversation_id or str(uuid.uuid4())
         metadata: dict = {"visibility": visibility}
         if name is not None:
             metadata["name"] = name
-        return self.replace(conversation_id, metadata)
+        return await self.replace(conversation_id, metadata)
 
-    def rename(self, conversation_id: str, name: str | None) -> None:
+    async def rename(self, conversation_id: str, name: str | None) -> None:
         """Set or clear the conversation name."""
         _validate_id(conversation_id, "conversationId")
-        status, _h, payload = self.machine.client.request(
+        status, _h, payload = await self.machine.client.request(
             self._path(conversation_id))
         if status < 200 or status >= 300:
             throw_problem(payload, status)
         metadata = json.loads(payload.decode()) if payload else {}
-        self.machine.client.request_json(
+        await self.machine.client.request_json(
             self._path(conversation_id), method="PUT",
             body={**metadata, "name": name})
 
-    def delete(self, conversation_id: str) -> None:
-        status, _headers, payload = self.machine.client.request(
+    async def delete(self, conversation_id: str) -> None:
+        status, _headers, payload = await self.machine.client.request(
             self._path(conversation_id), method="DELETE")
         if status < 200 or status >= 300:
             throw_problem(payload, status)
 
     # --- per-conversation instructions ---
 
-    def get_instructions(self, conversation_id: str) -> str:
+    async def get_instructions(self, conversation_id: str) -> str:
         """Conversation-specific instructions; '' means none."""
-        result = self.machine.client.request_json(
+        result = await self.machine.client.request_json(
             f"{self._path(conversation_id)}/instructions")
         return result.get("instructions", "")
 
-    def replace_instructions(self, conversation_id: str, instructions: str) -> str:
+    async def replace_instructions(self, conversation_id: str, instructions: str) -> str:
         """Replace conversation instructions; '' clears them."""
         if not isinstance(instructions, str):
             raise ValueError("Conversation instructions must be a string")
-        result = self.machine.client.request_json(
+        result = await self.machine.client.request_json(
             f"{self._path(conversation_id)}/instructions", method="PUT",
             body={"instructions": instructions})
         return result.get("instructions", "")
 
     # --- running ---
 
-    def prompt(self, conversation_id: str, text: str, model: str | None = None,
+    async def prompt(self, conversation_id: str, text: str, model: str | None = None,
                effort: str | None = None, read_only: bool | None = None,
                attachments: list[str] | None = None,
                response_schema: dict | None = None,
@@ -187,41 +189,44 @@ class Conversations:
             input_body["replaceTurnId"] = replace_turn_id
         if app_instructions:
             input_body["appInstructions"] = app_instructions
-        self.machine.client.request_json(
+        await self.machine.client.request_json(
             f"{self._path(conversation_id)}/run", method="POST",
             body=input_body)
 
-    def follow(self, conversation_id: str, on_event=None,
-               stall_timeout: float = RUN_STALL_SECONDS) -> bool:
+    async def follow(self, conversation_id: str, on_event=None,
+                     stall_timeout: float = RUN_STALL_SECONDS) -> bool:
         """Stream events of the current run. Returns False when no run is
         active (404), True after the stream ends. The stall timeout applies
-        to gaps between data; a stall raises TimeoutError."""
-        resp = self.machine.client.stream_request(
+        to gaps between data; a stall raises TimeoutError. The callback may
+        be sync or async (async ones are awaited)."""
+        resp = await self.machine.client.stream_request(
             f"{self._path(conversation_id)}/run",
             accept="application/x-ndjson", timeout=stall_timeout,
             allow=(404,))
         if resp.status == 404:
-            resp.close()
+            await resp.release()
             return False
         try:
-            for raw_line in resp:
+            async for raw_line in resp.content:
                 line = raw_line.decode().rstrip("\r\n")
                 if len(line.encode()) > MAX_EVENT_BYTES:
                     raise ValueError("Current run event is too large")
                 if line:
                     event = parse_run_event(line)
                     if event and on_event:
-                        on_event(event)
+                        result = on_event(event)
+                        if inspect.isawaitable(result):
+                            await result
         finally:
             try:
-                resp.close()
+                await resp.release()
             except Exception:
                 pass
         return True
 
-    def cancel(self, conversation_id: str) -> bool:
+    async def cancel(self, conversation_id: str) -> bool:
         """Cancel the current run; False when no run is active."""
-        status, _headers, payload = self.machine.client.request(
+        status, _headers, payload = await self.machine.client.request(
             f"{self._path(conversation_id)}/run", method="DELETE")
         if status == 404:
             return False

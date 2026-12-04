@@ -4,6 +4,9 @@ Ported from /rool-drive/mcp-cowork/mcp-server.py (the `_dav_*` layer and the
 drive-related parts of `Config`), which is the project's Python
 implementation of the files/WebDAV portion of @rool-dev/sdk.
 
+asyncio port (aiohttp transport; one shared ClientSession per
+DriveConfig, released with `await cfg.aclose()`).
+
 Semantics preserved verbatim from mcp-cowork:
 - drive-relative path validation (no traversal, no empty segments),
 - per-segment percent-encoding joined onto the api_base path prefix,
@@ -15,9 +18,10 @@ Semantics preserved verbatim from mcp-cowork:
 """
 
 import base64
-import http.client
 import re
 import urllib.parse
+
+import aiohttp
 
 __all__ = [
     "DriveConfig", "DriveError", "normalize_rel", "url_path",
@@ -47,6 +51,7 @@ class DriveConfig:
 
     def __init__(self, api_base, credential="", auth_mode="basic",
                  timeout=90.0):
+        self._session: aiohttp.ClientSession | None = None
         self.api_base = str(api_base)
         self.auth_mode = str(auth_mode)
         self.rool_credential = credential
@@ -61,6 +66,18 @@ class DriveConfig:
             self.api_prefix = self.api_prefix[: -len("/rool-drive")]
         if self.auth_mode not in ("basic", "token"):
             raise ValueError("auth_mode must be basic or token")
+
+    async def aclose(self) -> None:
+        """Release the shared aiohttp session."""
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+    async def _aiohttp_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=self.timeout))
+        return self._session
 
 
 def normalize_rel(rel):
@@ -125,37 +142,33 @@ def map_status(status, snippet, rel):
                        "detail": snippet[:300]})
 
 
-def request(cfg, method, rel, headers=None, body=None,
-            expect_ok=(200, 201, 204, 206, 207)):
-    """One-shot HTTPS request against the Rool drive API. Returns the live
-    (connection, response); the caller must exhaust the response (streaming)
-    and conn.close(). Errors map to structured DriveErrors."""
+async def request(cfg, method, rel, headers=None, body=None,
+                  expect_ok=(200, 201, 204, 206, 207)):
+    """One-shot request against the Rool drive API. Returns the open
+    aiohttp response; the caller must read/release() it. Errors map to
+    structured DriveErrors."""
     urlpath = url_path(cfg, rel)
     hdrs = auth_headers(cfg)
     if headers:
         hdrs.update(headers)
-    conn = http.client.HTTPSConnection(cfg.api_host, cfg.api_port,
-                                       timeout=cfg.timeout)
+    url = f"https://{cfg.api_host}:{cfg.api_port}{urlpath}"
+    session = await cfg._aiohttp_session()
     try:
-        conn.request(method, urlpath, body=body, headers=hdrs)
-        resp = conn.getresponse()
-    except (OSError, http.client.HTTPException) as exc:
-        try:
-            conn.close()
-        except Exception:
-            pass
+        response = await session.request(method, url, data=body, headers=hdrs)
+    except (OSError, aiohttp.ClientError) as exc:
         raise DriveError({"error": "rool_api_unreachable",
                           "api_base": cfg.api_base,
                           "reason": "%s: %s" % (type(exc).__name__, exc)})
-    if resp.status not in expect_ok:
+    if response.status not in expect_ok:
         snippet = ""
         try:
-            snippet = resp.read(2000).decode("utf-8", "replace")
+            snippet = (await response.content.read(2000)) \
+                .decode("utf-8", "replace")
         except Exception:
             pass
-        conn.close()
-        raise map_status(resp.status, snippet, rel)
-    return conn, resp
+        await response.release()
+        raise map_status(response.status, snippet, rel)
+    return response
 
 
 def extract_etag(propfind_xml):
@@ -164,20 +177,20 @@ def extract_etag(propfind_xml):
     return m.group(1) if m else None
 
 
-def read_file(cfg, rel):
+async def read_file(cfg, rel):
     """GET a whole drive file as bytes (convenience wrapper over request)."""
-    conn, resp = request(cfg, "GET", rel)
+    resp = await request(cfg, "GET", rel)
     try:
-        return resp.read()
+        return await resp.read()
     finally:
-        conn.close()
+        await resp.release()
 
 
-def write_file(cfg, rel, data, content_type="application/octet-stream"):
+async def write_file(cfg, rel, data, content_type="application/octet-stream"):
     """PUT bytes to a drive path (convenience wrapper over request)."""
-    conn, resp = request(cfg, "PUT", rel,
+    resp = await request(cfg, "PUT", rel,
                          headers={"Content-Type": content_type}, body=data)
     try:
-        resp.read()
+        await resp.read()
     finally:
-        conn.close()
+        await resp.release()

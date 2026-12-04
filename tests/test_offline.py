@@ -1,13 +1,14 @@
-"""Offline tests for pyrool: fake local servers, no Rool network access."""
+"""Offline tests for pyrool: fake local asyncio servers, no Rool network."""
 
+import asyncio
+import base64
 import json
 import os
 import tempfile
-import threading
 import unittest
 import urllib.parse
-import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import aiohttp
 
 import pyrool
 from pyrool import (
@@ -18,14 +19,10 @@ from pyrool import (
     resolve_auth_url,
     resolve_credentials_path,
 )
-
-
-def make_server(handler_cls):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-    server.daemon_threads = True
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server
+try:
+    from tests.fake_server import FakeAPI
+except ImportError:  # running from inside tests/ (discover -s tests)
+    from fake_server import FakeAPI
 
 
 class TestResolveAuthUrl(unittest.TestCase):
@@ -72,8 +69,8 @@ class NodeAuthBase(unittest.TestCase):
         return NodeAuth({"credentials_path": self.creds, "auth_url": auth_url, **extra})
 
 
-class TestCredentialStore(NodeAuthBase):
-    def test_roundtrip(self):
+class TestCredentialStore(NodeAuthBase, unittest.IsolatedAsyncioTestCase):
+    async def test_roundtrip(self):
         auth = self.make_auth()
         self.assertFalse(auth.is_authenticated())
         auth._write_credentials({
@@ -82,7 +79,7 @@ class TestCredentialStore(NodeAuthBase):
         })
         self.assertTrue(auth.is_authenticated())
         self.assertEqual(os.stat(self.creds).st_mode & 0o777, 0o600)
-        tokens = auth.get_tokens()
+        tokens = await auth.get_tokens()
         self.assertEqual(tokens["accessToken"], "a")
         self.assertEqual(tokens["roolToken"], "t")
 
@@ -112,110 +109,57 @@ class TestCredentialStore(NodeAuthBase):
         self.assertFalse(os.path.exists(self.creds))
 
 
-class _RefreshHandler(BaseHTTPRequestHandler):
-    behavior = {"status": 200, "body": {}}
+class TestRefresh(NodeAuthBase, unittest.IsolatedAsyncioTestCase):
+    async def test_refresh_success_updates_file(self):
+        behavior = {"status": 200,
+                    "body": {"id_token": "new", "refresh_token": "r2",
+                             "rool_token": "t2", "expires_in": 3600}}
 
-    def log_message(self, *args):
-        pass
+        async def handler(req):
+            assert req["path"] == "/refresh", req["path"]
+            return behavior["status"], {}, json.dumps(behavior["body"]).encode()
 
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        self.rfile.read(length)
-        status = self.behavior["status"]
-        body = json.dumps(self.behavior["body"]).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        async with FakeAPI(handler) as fake:
+            auth = self.make_auth(auth_url=f"http://127.0.0.1:{fake.port}")
+            auth._write_credentials({
+                "access_token": "old", "refresh_token": "r", "rool_token": "t",
+                "expires_at": 1,
+                "auth_url": f"http://127.0.0.1:{fake.port}",
+            })
+            tokens = await auth.get_tokens()
+            self.assertEqual(tokens["accessToken"], "new")
+            stored = json.load(open(self.creds))
+            self.assertEqual(stored["access_token"], "new")
+            self.assertEqual(stored["refresh_token"], "r2")
+            self.assertGreater(stored["expires_at"], __import__("time").time() * 1000)
 
+    async def test_refresh_401_signs_out(self):
+        async def handler(req):
+            return 401, {}, b"{}"
 
-class TestRefresh(NodeAuthBase):
-    def setUp(self):
-        super().setUp()
-        self.server = make_server(_RefreshHandler)
-        self.port = self.server.server_address[1]
-
-    def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
-        super().tearDown()
-
-    def write_expired(self, **overrides):
-        creds = {
-            "access_token": "old", "refresh_token": "r", "rool_token": "t",
-            "expires_at": 1, "auth_url": f"http://127.0.0.1:{self.port}",
-        }
-        creds.update(overrides)
-        auth = self.make_auth(auth_url=f"http://127.0.0.1:{self.port}")
-        auth._write_credentials(creds)
-        return auth
-
-    def test_refresh_success_updates_file(self):
-        _RefreshHandler.behavior = {
-            "status": 200,
-            "body": {"id_token": "new", "refresh_token": "r2",
-                     "rool_token": "t2", "expires_in": 3600},
-        }
-        auth = self.write_expired()
-        tokens = auth.get_tokens()
-        self.assertEqual(tokens["accessToken"], "new")
-        stored = json.load(open(self.creds))
-        self.assertEqual(stored["access_token"], "new")
-        self.assertEqual(stored["refresh_token"], "r2")
-        self.assertGreater(stored["expires_at"], __import__("time").time() * 1000)
-
-    def test_refresh_401_signs_out(self):
-        _RefreshHandler.behavior = {"status": 401, "body": {}}
-        auth = self.write_expired()
-        with self.assertRaises(NodeAuthLoginRequiredError):
-            auth.get_tokens()
-        self.assertFalse(os.path.exists(self.creds))
+        async with FakeAPI(handler) as fake:
+            auth = self.make_auth(auth_url=f"http://127.0.0.1:{fake.port}")
+            auth._write_credentials({
+                "access_token": "old", "refresh_token": "r", "rool_token": "t",
+                "expires_at": 1,
+                "auth_url": f"http://127.0.0.1:{fake.port}",
+            })
+            with self.assertRaises(NodeAuthLoginRequiredError):
+                await auth.get_tokens()
+            self.assertFalse(os.path.exists(self.creds))
 
 
-class _LoginCallbackTarget:
-    """Captures login() calls by overriding open_url, then completes the
-    callback by POSTing the token form to the local callback server."""
+class TestLoginFlow(NodeAuthBase, unittest.IsolatedAsyncioTestCase):
+    async def _post_callback(self, redirect_port: int, form: dict):
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                    f"http://127.0.0.1:{redirect_port}/callback",
+                    data=form, headers={
+                        "Content-Type": "application/x-www-form-urlencoded"
+                    }) as response:
+                return response.status
 
-    def __init__(self, test):
-        self.test = test
-        self.url = None
-
-    def open(self, url):
-        self.url = url
-        parsed = urllib.parse.urlsplit(url)
-        query = dict(urllib.parse.parse_qsl(parsed.query))
-        port = urllib.parse.urlsplit(query["redirect_uri"]).port
-        form = urllib.parse.urlencode({
-            "state": query["state"],
-            "id_token": "access-123",
-            "refresh_token": "refresh-123",
-            "rool_token": "rool-123",
-            "expires_in": "3600",
-        }).encode()
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{port}/callback", data=form,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            method="POST")
-        with urllib.request.urlopen(request, timeout=10) as response:
-            self.test.assertEqual(response.status, 200)
-
-
-class TestLoginFlow(NodeAuthBase):
-    def test_login_writes_credentials(self):
-        target = _LoginCallbackTarget(self)
-        auth = self.make_auth(open_url=target.open)
-        auth.login("pyrool test")
-        self.assertIsNotNone(target.url)
-        self.assertIn("app_name=pyrool+test", target.url)
-        self.assertIn("state=", target.url)
-        self.assertTrue(auth.is_authenticated())
-        tokens = auth.get_tokens()
-        self.assertEqual(tokens["accessToken"], "access-123")
-        self.assertEqual(tokens["roolToken"], "rool-123")
-
-    def test_login_state_mismatch_rejected(self):
-        # A callback with the wrong state must not produce credentials.
+    async def test_login_writes_credentials(self):
         captured = {}
 
         def open_url(url):
@@ -223,116 +167,163 @@ class TestLoginFlow(NodeAuthBase):
             parsed = urllib.parse.urlsplit(url)
             query = dict(urllib.parse.parse_qsl(parsed.query))
             port = urllib.parse.urlsplit(query["redirect_uri"]).port
-            form = urllib.parse.urlencode({
-                "state": "wrong-state",
-                "id_token": "x", "refresh_token": "y", "expires_in": "60",
-            }).encode()
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{port}/callback", data=form,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-                method="POST")
-            try:
-                urllib.request.urlopen(request, timeout=10)
-            except urllib.error.HTTPError:
-                pass  # expected 400
+            captured["port"] = port
+            return True
 
         auth = self.make_auth(open_url=open_url)
+        task = asyncio.ensure_future(auth.login("pyrool test"))
+        # wait until the browser-opener ran, then complete the callback
+        for _ in range(100):
+            if "port" in captured:
+                break
+            await asyncio.sleep(0.05)
+        self.assertIn("port", captured, "login never opened the browser")
+        status = await self._post_callback(captured["port"], {
+            "state": urllib.parse.parse_qs(
+                urllib.parse.urlsplit(captured["url"]).query)["state"][0],
+            "id_token": "access-123",
+            "refresh_token": "refresh-123",
+            "rool_token": "rool-123",
+            "expires_in": "3600",
+        })
+        self.assertEqual(status, 200)
+        await asyncio.wait_for(task, 5)
+        self.assertIn("app_name=pyrool+test", captured["url"])
+        self.assertIn("state=", captured["url"])
+        self.assertTrue(auth.is_authenticated())
+        tokens = await auth.get_tokens()
+        self.assertEqual(tokens["accessToken"], "access-123")
+        self.assertEqual(tokens["roolToken"], "rool-123")
+
+    async def test_login_state_mismatch_rejected(self):
+        captured = {}
+
+        def open_url(url):
+            captured["url"] = url
+            query = dict(urllib.parse.parse_qsl(
+                urllib.parse.urlsplit(url).query))
+            captured["port"] = urllib.parse.urlsplit(
+                query["redirect_uri"]).port
+            return True
+
+        auth = self.make_auth(open_url=open_url)
+        task = asyncio.ensure_future(auth.login("pyrool test"))
+        for _ in range(100):
+            if "port" in captured:
+                break
+            await asyncio.sleep(0.05)
+        status = await self._post_callback(captured["port"], {
+            "state": "wrong-state",
+            "id_token": "x", "refresh_token": "y", "expires_in": "60",
+        })
+        self.assertEqual(status, 400)  # expected rejection
         with self.assertRaises(RuntimeError):
-            auth.login("pyrool test")
+            await asyncio.wait_for(task, 5)
         self.assertFalse(auth.is_authenticated())
 
 
-class _ApiHandler(BaseHTTPRequestHandler):
-    behavior = {"calls": []}
+class TestClient(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.fake = await FakeAPI(self.handler).start()
 
-    def log_message(self, *args):
-        pass
+    async def asyncTearDown(self):
+        await self.fake.stop()
 
-    def _reply(self, status, obj, headers=None):
-        body = json.dumps(obj).encode()
-        self.send_response(status)
-        for key, value in (headers or {}).items():
-            self.send_header(key, value)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_GET(self):
-        _ApiHandler.behavior.setdefault("calls", []).append({
-            "path": self.path,
-            "authorization": self.headers.get("Authorization"),
-            "rool": self.headers.get("X-Rool-Token"),
-            "sdk": self.headers.get("X-Rool-SDK-Name"),
-            "accept": self.headers.get("Accept"),
+    async def handler(self, req):
+        self.behavior = getattr(self, "behavior", {})
+        self.behavior.setdefault("calls", []).append({
+            "path": req["path"],
+            "authorization": req["headers"].get("authorization"),
+            "rool": req["headers"].get("x-rool-token"),
+            "sdk": req["headers"].get("x-rool-sdk-name"),
+            "accept": req["headers"].get("accept"),
+            "app": req["headers"].get("x-rool-app-name"),
         })
-        plan = _ApiHandler.behavior
-        if plan.get("problem"):
-            self._reply(plan["problem"]["status"], plan["problem"]["body"])
-            return
-        if plan.get("route_change_first"):
-            if len(plan["calls"]) == 1:
-                self.send_response(421)
-                self.send_header("Rool-Machine-Route-Changed", "1")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-        self._reply(200, plan.get("body", {}))
+        if self.behavior.get("problem"):
+            problem = self.behavior["problem"]
+            return problem["status"], {}, json.dumps(problem["body"]).encode()
+        if self.behavior.get("route_change_first") and \
+                len(self.behavior["calls"]) == 1:
+            return 421, {"Rool-Machine-Route-Changed": "1"}, b""
+        return 200, {}, json.dumps(self.behavior.get("body", {})).encode()
 
-
-class TestClient(unittest.TestCase):
-    def setUp(self):
-        _ApiHandler.behavior = {"calls": []}
-        self.server = make_server(_ApiHandler)
-        self.port = self.server.server_address[1]
-        self.client = RoolClient(
+    def make_client(self):
+        return RoolClient(
             get_tokens=lambda: {"accessToken": "tok-1", "roolToken": "rool-1"},
-            api_url=f"http://127.0.0.1:{self.port}",
+            api_url=f"http://127.0.0.1:{self.fake.port}",
             app_name="pyrool-test",
         )
 
-    def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
-
-    def test_headers_and_result(self):
-        _ApiHandler.behavior = {"body": {"machines": [{"id": "m1", "name": "X"}]}}
-        data = self.client.list_machines()
+    async def test_headers_and_result(self):
+        self.behavior = {"body": {"machines": [{"id": "m1", "name": "X"}]}}
+        client = self.make_client()
+        try:
+            data = await client.list_machines()
+        finally:
+            await client.close()
         self.assertEqual(data["machines"][0]["id"], "m1")
-        call = _ApiHandler.behavior["calls"][0]
+        call = self.behavior["calls"][0]
         self.assertEqual(call["authorization"], "Bearer tok-1")
         self.assertEqual(call["rool"], "rool-1")
         self.assertEqual(call["sdk"], "pyrool")
         self.assertEqual(call["accept"], "application/json")
+        self.assertEqual(call["app"], "pyrool-test")
 
-    def test_problem_raises(self):
-        _ApiHandler.behavior = {"problem": {
+    async def test_problem_raises(self):
+        self.behavior = {"problem": {
             "status": 403,
             "body": {"type": "about:blank", "title": "Forbidden",
                      "status": 403, "code": "not_allowed", "detail": "nope"},
         }}
-        with self.assertRaises(RoolProblem) as caught:
-            self.client.list_machines()
+        client = self.make_client()
+        try:
+            with self.assertRaises(RoolProblem) as caught:
+                await client.list_machines()
+        finally:
+            await client.close()
         self.assertEqual(caught.exception.code, "not_allowed")
         self.assertEqual(caught.exception.status, 403)
 
-    def test_problem_code_renaming(self):
-        _ApiHandler.behavior = {"problem": {
+    async def test_problem_code_renaming(self):
+        self.behavior = {"problem": {
             "status": 403,
             "body": {"status": 403, "code": "account_suspended", "detail": "d"},
         }}
-        with self.assertRaises(RoolProblem) as caught:
-            self.client.list_machines()
+        client = self.make_client()
+        try:
+            with self.assertRaises(RoolProblem) as caught:
+                await client.list_machines()
+        finally:
+            await client.close()
         self.assertEqual(caught.exception.code, "user_suspended")
 
-    def test_route_change_retry(self):
-        _ApiHandler.behavior = {
-            "route_change_first": True,
-            "body": {"machines": []},
-        }
-        data = self.client.list_machines()
+    async def test_route_change_retry(self):
+        self.behavior = {"route_change_first": True, "body": {"machines": []}}
+        client = self.make_client()
+        try:
+            data = await client.list_machines()
+        finally:
+            await client.close()
         self.assertEqual(data, {"machines": []})
-        self.assertEqual(len(_ApiHandler.behavior["calls"]), 2)
+        self.assertEqual(len(self.behavior["calls"]), 2)
+
+    async def test_async_get_tokens_supported(self):
+        calls = []
+
+        async def get_tokens():
+            calls.append(1)
+            return {"accessToken": "tok-a"}
+
+        client = RoolClient(get_tokens=get_tokens,
+                            api_url=f"http://127.0.0.1:{self.fake.port}",
+                            app_name="test")
+        try:
+            await client.get_user() if False else await client.list_machines()
+        finally:
+            await client.close()
+        self.assertEqual(self.behavior["calls"][0]["authorization"],
+                         "Bearer tok-a")
+        self.assertTrue(calls)  # the async get_tokens was consulted
 
 
 if __name__ == "__main__":

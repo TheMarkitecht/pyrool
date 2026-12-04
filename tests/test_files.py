@@ -135,21 +135,29 @@ class TestEtag(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("PYROOL_LIVE") == "1",
                      "live drive tests need PYROOL_LIVE=1 plus credentials "
                      "(PYROOL_DRIVE_BASE, PYROOL_DRIVE_CREDENTIAL)")
-class TestLive(unittest.TestCase):
-    def setUp(self):
+class TestLive(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
         self.cfg = DriveConfig(
             api_base=os.environ["PYROOL_DRIVE_BASE"],
             credential=os.environ["PYROOL_DRIVE_CREDENTIAL"],
             auth_mode=os.environ.get("PYROOL_DRIVE_AUTH_MODE", "basic"))
 
-    def test_write_read_roundtrip(self):
+    async def asyncTearDown(self):
+        await self.cfg.aclose()
+
+    async def test_write_read_roundtrip(self):
         rel = "pyrool-live-test/roundtrip.txt"
         payload = b"pyrool live " + os.urandom(8)
-        files.write_file(self.cfg, rel, payload)
-        self.assertEqual(files.read_file(self.cfg, rel), payload)
+        await files.write_file(self.cfg, rel, payload)
+        self.assertEqual(await files.read_file(self.cfg, rel), payload)
 
-    def test_missing_file_maps_to_not_found(self):
-        p = raises_drive_error(files.read_file, self.cfg,
-                               "pyrool-live-test/definitely-missing.bin")
+    async def test_missing_file_maps_to_not_found(self):
+        try:
+            await files.read_file(self.cfg,
+                                  "pyrool-live-test/definitely-missing.bin")
+        except DriveError as exc:
+            p = exc.payload
+        else:
+            p = None
         self.assertIsNotNone(p)
         self.assertEqual(p.get("error"), "rool_api_not_found")

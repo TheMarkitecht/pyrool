@@ -1,58 +1,65 @@
 """Tests for pyrool.exec (the exec API port).
 
 Offline: frame parser cases fed byte streams directly, plus an
-end-to-end Machine.exec() against a fake HTTP server (the exec route is
-a plain JSON API, not DAV). Live: skipped unless PYROOL_LIVE=1 with
-PYROOL_TEST_MACHINE set.
+end-to-end Machine.exec() against a fake asyncio HTTP server. Live:
+skipped unless PYROOL_LIVE=1 with PYROOL_TEST_MACHINE set.
 """
 
+import json
 import os
-import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+
+try:
+    from tests.fake_server import FakeAPI, client_for
+except ImportError:
+    from fake_server import FakeAPI, client_for
 
 from pyrool import exec as exec_mod
-from pyrool.exec import ExecError, collect_exec, frame, read_exec_stream
-from pyrool.client import RoolClient
+from pyrool.exec import ExecError, collect_exec, frame, parse_exec_chunks
 from pyrool.machine import RoolMachine
 
 EXIT_BODY = b'{"exitCode": 0, "stdoutBytes": 5, "stderrBytes": 0, "durationMs": 12}'
 
 
-class TestFrameParser(unittest.TestCase):
-    def events(self, *chunks):
-        return list(read_exec_stream(chunks))
+async def _agen(chunks):
+    for chunk in chunks:
+        yield chunk
 
-    def test_stdout_then_exit(self):
-        events = self.events(frame(exec_mod.STDOUT, b"hello"),
-                             frame(exec_mod.EXIT, EXIT_BODY))
+
+class TestFrameParser(unittest.IsolatedAsyncioTestCase):
+    async def events(self, *chunks):
+        return [event async for event in parse_exec_chunks(_agen(chunks))]
+
+    async def test_stdout_then_exit(self):
+        events = await self.events(frame(exec_mod.STDOUT, b"hello"),
+                                   frame(exec_mod.EXIT, EXIT_BODY))
         self.assertEqual(events, [
             {"type": "stdout", "data": b"hello"},
             {"type": "exit", "exitCode": 0, "durationMs": 12}])
 
-    def test_frames_split_across_chunks(self):
+    async def test_frames_split_across_chunks(self):
         exit_body = b'{"exitCode": 0, "stdoutBytes": 3, "stderrBytes": 0, "durationMs": 12}'
         whole = frame(exec_mod.STDOUT, b"abc") + frame(exec_mod.EXIT, exit_body)
-        events = self.events(whole[:1], whole[1:4], whole[4:])
+        events = await self.events(whole[:1], whole[1:4], whole[4:])
         self.assertEqual(events[-1]["type"], "exit")
         self.assertEqual(events[0], {"type": "stdout", "data": b"abc"})
 
-    def test_stderr_and_zero_exit(self):
-        events = self.events(
+    async def test_stderr_and_zero_exit(self):
+        events = await self.events(
             frame(exec_mod.STDERR, b"warn"),
             frame(exec_mod.EXIT,
                   b'{"exitCode": 3, "stdoutBytes": 0, "stderrBytes": 4, "durationMs": 1}'))
         self.assertEqual(events[0], {"type": "stderr", "data": b"warn"})
         self.assertEqual(events[1]["exitCode"], 3)
 
-    def test_error_frame_echoed_as_stderr_then_raises_at_end(self):
+    async def test_error_frame_echoed_as_stderr_then_raises_at_end(self):
         with self.assertRaises(ExecError) as caught:
-            self.events(frame(exec_mod.ERROR, b"no such command"))
+            await self.events(frame(exec_mod.ERROR, b"no such command"))
         self.assertEqual(str(caught.exception), "no such command")
 
-    def test_error_frame_then_exit_ok(self):
+    async def test_error_frame_then_exit_ok(self):
         # machine cut the command off: reason on stderr, exit -1
-        events = self.events(
+        events = await self.events(
             frame(exec_mod.ERROR, b"timed out"),
             frame(exec_mod.EXIT,
                   b'{"exitCode": -1, "stdoutBytes": 0, "stderrBytes": 0, "durationMs": 5000}'))
@@ -60,146 +67,190 @@ class TestFrameParser(unittest.TestCase):
                                      "data": b"timed out\n"})
         self.assertEqual(events[1]["exitCode"], -1)
 
-    def test_lost_output_detected(self):
+    async def test_lost_output_detected(self):
         body = b'{"exitCode": 0, "stdoutBytes": 6, "stderrBytes": 0, "durationMs": 12}'
         with self.assertRaises(ExecError) as caught:
-            self.events(frame(exec_mod.STDOUT, b"hello"),
-                        frame(exec_mod.EXIT, body))
+            await self.events(frame(exec_mod.STDOUT, b"hello"),
+                              frame(exec_mod.EXIT, body))
         self.assertEqual(str(caught.exception),
                          "Part of the command's output was lost")
 
-    def test_unknown_kind(self):
+    async def test_unknown_kind(self):
         with self.assertRaises(ExecError) as caught:
-            self.events(frame(9, b"x"))
+            await self.events(frame(9, b"x"))
         self.assertIn("Unknown exec frame kind 9", str(caught.exception))
 
-    def test_ends_without_exit(self):
+    async def test_ends_without_exit(self):
         with self.assertRaises(ExecError) as caught:
-            self.events(frame(exec_mod.STDOUT, b"partial"))
+            await self.events(frame(exec_mod.STDOUT, b"partial"))
         self.assertEqual(str(caught.exception),
                          "The command's output ended before its exit")
 
-    def test_partial_length_prefix_waits_for_more(self):
+    async def test_partial_length_prefix_waits_for_more(self):
         # a length prefix split mid-bytes must not emit a bogus frame
         first = frame(exec_mod.STDOUT, b"hi")
         exit_body = b'{"exitCode": 0, "stdoutBytes": 2, "stderrBytes": 0, "durationMs": 1}'
-        events = self.events(first[:3], first[3:], frame(exec_mod.EXIT, exit_body))
+        events = await self.events(first[:3], first[3:],
+                                   frame(exec_mod.EXIT, exit_body))
         self.assertEqual(events[0]["data"], b"hi")
 
 
-class TestCollectExec(unittest.TestCase):
-    def test_collect(self):
-        result = collect_exec(iter([
-            {"type": "stdout", "data": b"h\xc3"},            # first half of é
-            {"type": "stdout", "data": b"\xa9llo"},   # split UTF-8 é
-            {"type": "stderr", "data": b"warn"},
-            {"type": "exit", "exitCode": 2, "durationMs": 7}]))
+class TestCollectExec(unittest.IsolatedAsyncioTestCase):
+    async def test_collect(self):
+        async def events():
+            yield {"type": "stdout", "data": b"h\xc3"}            # first half of é
+            yield {"type": "stdout", "data": b"\xa9llo"}   # split UTF-8 é
+            yield {"type": "stderr", "data": b"warn"}
+            yield {"type": "exit", "exitCode": 2, "durationMs": 7}
+
+        result = await collect_exec(events())
         self.assertEqual(result, {"exitCode": 2, "stdout": "héllo",
                                   "stderr": "warn", "durationMs": 7})
 
-    def test_no_exit_raises(self):
+    async def test_no_exit_raises(self):
+        async def events():
+            yield {"type": "stdout", "data": b"x"}
+
         with self.assertRaises(ExecError):
-            collect_exec(iter([{"type": "stdout", "data": b"x"}]))
+            await collect_exec(events())
 
 
-class _Handler(BaseHTTPRequestHandler):
-    routes = {}
+class TestExecAgainstFakeServer(unittest.IsolatedAsyncioTestCase):
+    async def test_exec_end_to_end(self):
+        payload = (frame(exec_mod.STDOUT, b"out\n")
+                   + frame(exec_mod.STDERR, b"err\n")
+                   + frame(exec_mod.EXIT, json.dumps({
+                       "exitCode": 0, "stdoutBytes": 4,
+                       "stderrBytes": 4, "durationMs": 5}).encode()))
+        captured = {}
 
-    def do_POST(self):
-        body = self.rfile.read(int(self.headers["Content-Length"]))
-        self.server.last_request = (self.path, dict(self.headers), body)
-        for prefix, (status, ctype, payload) in self.routes.items():
-            if self.path.startswith(prefix):
-                self.send_response(status)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-                return
-        self.send_response(404)
-        self.end_headers()
+        async def handler(req):
+            captured.update(req)
+            return 200, {"Content-Type": "text/plain"}, payload
 
-    def log_message(self, *args):
-        pass
+        async with FakeAPI(handler) as fake:
+            client = client_for(fake)
+            machine = RoolMachine(client, "m1")
+            try:
+                result = await machine.exec("ls", stdin="in", timeout_ms=1000)
+            finally:
+                await client.close()
+        self.assertEqual(result, {"exitCode": 0, "stdout": "out\n",
+                                  "stderr": "err\n", "durationMs": 5})
+        self.assertEqual(captured["path"], "/v2/machines/m1/exec")
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(captured["headers"]["accept"],
+                         "application/vnd.rool.exec-stream")
+        self.assertEqual(json.loads(captured["body"]),
+                         {"command": "ls", "stdin": "in", "timeoutMs": 1000})
+
+    async def test_exec_request_shape(self):
+        payload = (frame(exec_mod.STDOUT, b"out\n")
+                   + frame(exec_mod.EXIT, json.dumps({
+                       "exitCode": 0, "stdoutBytes": 4,
+                       "stderrBytes": 0, "durationMs": 5}).encode()))
+        captured = {}
+
+        async def handler(req):
+            captured.update(req)
+            return 200, {"Content-Type": "text/plain"}, payload
+
+        async with FakeAPI(handler) as fake:
+            client = client_for(fake)
+            machine = RoolMachine(client, "m1")
+            try:
+                await machine.exec("ls", stdin="in", timeout_ms=1000)
+            finally:
+                await client.close()
+        self.assertEqual(captured["path"], "/v2/machines/m1/exec")
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(captured["headers"]["accept"],
+                         "application/vnd.rool.exec-stream")
+        self.assertEqual(json.loads(captured["body"]),
+                         {"command": "ls", "stdin": "in", "timeoutMs": 1000})
+
+    async def test_exec_unrunnable_command_raises(self):
+        payload = frame(exec_mod.ERROR, b"no such file")
+
+        async def handler(req):
+            return 200, {"Content-Type": "text/plain"}, payload
+
+        async with FakeAPI(handler) as fake:
+            client = client_for(fake)
+            machine = RoolMachine(client, "m1")
+            try:
+                with self.assertRaises(ExecError) as caught:
+                    await machine.exec("nope")
+            finally:
+                await client.close()
+        self.assertEqual(str(caught.exception), "no such file")
+
+    async def test_exec_problem_status_raises(self):
+        async def handler(req):
+            return 403, {"Content-Type": "application/problem+json"}, \
+                b'{"title":"forbidden"}'
+
+        async with FakeAPI(handler) as fake:
+            client = client_for(fake)
+            machine = RoolMachine(client, "m1")
+            try:
+                with self.assertRaises(Exception):
+                    await machine.exec("nope")
+            finally:
+                await client.close()
+
+    async def test_exec_stream_yields_interleaved(self):
+        payload = (frame(exec_mod.STDOUT, b"a")
+                   + frame(exec_mod.STDERR, b"b")
+                   + frame(exec_mod.EXIT, json.dumps({
+                       "exitCode": 0, "stdoutBytes": 1,
+                       "stderrBytes": 1, "durationMs": 2}).encode()))
+
+        async def handler(req):
+            return 200, {}, payload
+
+        async with FakeAPI(handler) as fake:
+            client = client_for(fake)
+            machine = RoolMachine(client, "m1")
+            try:
+                events = [event async for event in machine.exec_stream("x")]
+            finally:
+                await client.close()
+        self.assertEqual([e["type"] for e in events],
+                         ["stdout", "stderr", "exit"])
 
 
 @unittest.skipUnless(os.environ.get("PYROOL_LIVE") == "1",
                      "live tests need PYROOL_LIVE=1 plus PYROOL_TEST_MACHINE")
-class TestLive(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        import json as _json
+class TestLive(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
         from pyrool import NodeAuth
         auth = NodeAuth()
         if not auth.is_authenticated():
-            auth.login("pyrool tests")
+            await auth.login("pyrool tests")
+        from pyrool.client import RoolClient
         machine_id = os.environ.get("PYROOL_TEST_MACHINE")
         if not machine_id:
-            machine_id = RoolClient(get_tokens=auth.get_tokens,
-                                    app_name="pyrool tests") \
-                .list_machines()["machines"][0]["id"]
-        cls.machine = RoolMachine(machine_id,
-                                  RoolClient(get_tokens=auth.get_tokens,
-                                             app_name="pyrool tests"))
-        cls._json = _json
+            client = RoolClient(get_tokens=auth.get_tokens,
+                                app_name="pyrool tests")
+            try:
+                machine_id = (await client.list_machines())["machines"][0]["id"]
+            finally:
+                await client.close()
+        self.client = RoolClient(get_tokens=auth.get_tokens,
+                                 app_name="pyrool tests")
+        self.machine = RoolMachine(self.client, machine_id)
 
-    def test_exec_true(self):
-        result = self.machine.exec("echo rool-exec-probe")
+    async def asyncTearDown(self):
+        await self.client.close()
+
+    async def test_exec_true(self):
+        result = await self.machine.exec("echo rool-exec-probe")
         self.assertEqual(result["exitCode"], 0)
         self.assertEqual(result["stdout"].strip(), "rool-exec-probe")
         self.assertIsInstance(result["durationMs"], int)
 
-    def test_exec_false(self):
-        result = self.machine.exec("false")
+    async def test_exec_false(self):
+        result = await self.machine.exec("false")
         self.assertEqual(result["exitCode"], 1)
         self.assertEqual(result["stdout"], "")
-
-
-class TestExecAgainstFakeServer(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        import json as _json
-        cls._json = _json
-        cls.server = HTTPServer(("127.0.0.1", 0), _Handler)
-        cls.port = cls.server.server_address[1]
-        _Handler.routes = {}
-        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.server.shutdown()
-
-    def make_machine(self):
-        client = RoolClient(get_tokens=lambda: {"accessToken": "tok"},
-                            api_url=f"http://127.0.0.1:{self.port}",
-                            app_name="test")
-        return RoolMachine(client, "m1")
-
-    def test_exec_end_to_end(self):
-        payload = (frame(exec_mod.STDOUT, b"out\n")
-                   + frame(exec_mod.STDERR, b"err\n")
-                   + frame(exec_mod.EXIT, self._json.dumps({
-                       "exitCode": 0, "stdoutBytes": 4,
-                       "stderrBytes": 4, "durationMs": 5}).encode()))
-        _Handler.routes = {"/v2/machines/m1/exec": (200, "text/plain", payload)}
-        result = self.make_machine().exec("ls", stdin="in", timeout_ms=1000)
-        self.assertEqual(result, {"exitCode": 0, "stdout": "out\n",
-                                  "stderr": "err\n", "durationMs": 5})
-        path, headers, body = self.server.last_request
-        self.assertEqual(path, "/v2/machines/m1/exec")
-        self.assertEqual(headers["Accept"], "application/vnd.rool.exec-stream")
-        self.assertEqual(self._json.loads(body),
-                         {"command": "ls", "stdin": "in", "timeoutMs": 1000})
-
-    def test_exec_unrunnable_command_raises(self):
-        payload = frame(exec_mod.ERROR, b"no such file")
-        _Handler.routes = {"/v2/machines/m1/exec": (200, "text/plain", payload)}
-        with self.assertRaises(ExecError) as caught:
-            self.make_machine().exec("nope")
-        self.assertEqual(str(caught.exception), "no such file")
-
-    def test_exec_problem_status_raises(self):
-        _Handler.routes = {"/v2/machines/m1/exec": (403, "application/problem+json",
-                                                    b'{"title":"forbidden"}')}
-        with self.assertRaises(Exception):
-            self.make_machine().exec("nope")

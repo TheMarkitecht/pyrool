@@ -1,4 +1,7 @@
-"""Machine and agent APIs, ported from @rool-dev/sdk dist/machine.js and agents.js."""
+"""Machine and agent APIs, ported from @rool-dev/sdk dist/machine.js and agents.js.
+
+asyncio port: every network method is a coroutine; exec_stream and
+search_all are async generators."""
 
 from __future__ import annotations
 
@@ -28,14 +31,15 @@ class RoolMachine:
         self.path = f"/v2/machines/{urllib.parse.quote(machine_id, safe='')}"
         self.agents = MachineAgents(self)
 
-    def get(self) -> dict:
+    async def get(self) -> dict:
         """The machine summary."""
-        return self.client.request_json(self.path)
+        return await self.client.request_json(self.path)
 
-    def exec_stream(self, command, stdin=None, timeout_ms=None,
-                    as_user_id=None):
+    async def exec_stream(self, command, stdin=None, timeout_ms=None,
+                          as_user_id=None):
         """Run a command and receive its output as it is produced, as
-        bytes; the last event is its exit (see pyrool.exec)."""
+        bytes; the last event is its exit (see pyrool.exec). An async
+        generator."""
         from . import exec as exec_module
         body = {"command": command}
         if stdin is not None:
@@ -44,25 +48,27 @@ class RoolMachine:
             body["timeoutMs"] = timeout_ms
         if as_user_id is not None:
             body["asUserId"] = as_user_id
-        response = self.client.stream_request(
+        response = await self.client.stream_request(
             f"{self.path}/exec", exec_module.EXEC_ACCEPT, method="POST",
             body=json.dumps(body).encode("utf-8"))
         try:
-            yield from exec_module.read_exec_stream(response)
+            async for event in exec_module.parse_exec_chunks(
+                    exec_module.response_chunks(response)):
+                yield event
         finally:
-            response.close()
+            await response.release()
 
-    def exec(self, command, stdin=None, timeout_ms=None, as_user_id=None):
+    async def exec(self, command, stdin=None, timeout_ms=None, as_user_id=None):
         """Run a command as the authenticated member and collect its
         output as text: {"exitCode", "stdout", "stderr", "durationMs"}."""
         from . import exec as exec_module
-        return exec_module.collect_exec(
+        return await exec_module.collect_exec(
             self.exec_stream(command, stdin=stdin, timeout_ms=timeout_ms,
                              as_user_id=as_user_id))
 
     SEARCH_TYPES = ("conversations", "files", "objects")
 
-    def search(self, query, types=None, limit=None, cursor=None):
+    async def search(self, query, types=None, limit=None, cursor=None):
         """Search within this machine. Results reflect current readable
         files, not a saved index. Returns
         {"results": [...], "nextCursor": str | None, "incomplete": bool}.
@@ -83,24 +89,27 @@ class RoolMachine:
         if cursor:
             params["cursor"] = cursor
         qs = urllib.parse.urlencode(params)
-        return self.client.request_json(f"{self.path}/search?{qs}")
+        return await self.client.request_json(f"{self.path}/search?{qs}")
 
-    def search_all(self, query, types=None, limit=100):
+    async def search_all(self, query, types=None, limit=100):
         """Convenience on top of search(): yield every result page by
-        following nextCursor with the same query and types. (pyrool
-        extension; the TS SDK exposes only the paged call.)"""
+        following nextCursor with the same query and types. An async
+        generator. (pyrool extension; the TS SDK exposes only the paged
+        call.)"""
         cursor = None
         while True:
-            page = self.search(query, types=types, limit=limit, cursor=cursor)
-            yield from page.get("results", [])
+            page = await self.search(query, types=types, limit=limit,
+                                     cursor=cursor)
+            for result in page.get("results", []):
+                yield result
             cursor = page.get("nextCursor")
             if not cursor:
                 return
 
-    def get_models(self) -> dict:
+    async def get_models(self) -> dict:
         """The models a prompt on this machine may use; refetch on a
         providers_changed event (see pyrool.events)."""
-        return self.client.request_json(f"{self.path}/models")
+        return await self.client.request_json(f"{self.path}/models")
 
 
 class MachineAgents:
@@ -117,22 +126,22 @@ class MachineAgents:
     def _base(self) -> str:
         return f"{self.machine.path}/agents"
 
-    def list(self) -> list[dict]:
+    async def list(self) -> list[dict]:
         """Every agent on the machine, as [{'id': ..., 'system': ...}, ...]."""
-        data = self.machine.client.request_json(self._base)
+        data = await self.machine.client.request_json(self._base)
         ids = data.get("agents", []) if isinstance(data, dict) else data
         result = []
         for agent_id in ids:
-            agent = self.get(agent_id)
+            agent = await self.get(agent_id)
             if agent is None:
                 raise RuntimeError(f"Listed agent {agent_id} is unavailable")
             result.append(agent)
         return result
 
-    def get(self, agent_id: str) -> dict | None:
+    async def get(self, agent_id: str) -> dict | None:
         """One agent's definition, or None when it does not exist."""
         _validate_id(agent_id, "agentId")
-        status, _headers, payload = self.machine.client.request(
+        status, _headers, payload = await self.machine.client.request(
             f"{self._base}/{urllib.parse.quote(agent_id, safe='')}"
         )
         if status == 404:
@@ -144,11 +153,11 @@ class MachineAgents:
             definition = {"id": agent_id, **definition}
         return definition
 
-    def create(self, agent_id: str, system: str) -> dict:
+    async def create(self, agent_id: str, system: str) -> dict:
         """Create (PUT) an agent definition; 'system' is required."""
         _validate_id(agent_id, "agentId")
         self._validate_definition(system)
-        data = self.machine.client.request_json(
+        data = await self.machine.client.request_json(
             f"{self._base}/{urllib.parse.quote(agent_id, safe='')}",
             method="PUT",
             body={"system": system},
@@ -157,10 +166,11 @@ class MachineAgents:
             data = {"id": agent_id, **data}
         return data
 
-    def delete(self, agent_id: str) -> None:
+    async def delete(self, agent_id: str) -> None:
         _validate_id(agent_id, "agentId")
-        status, _headers, payload = self.machine.client.request(
-            f"{self._base}/{urllib.parse.quote(agent_id, safe='')}", method="DELETE"
+        status, _headers, payload = await self.machine.client.request(
+            f"{self._base}/{urllib.parse.quote(agent_id, safe='')}",
+            method="DELETE"
         )
         if status < 200 or status >= 300:
             throw_problem(payload, status)

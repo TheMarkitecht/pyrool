@@ -194,7 +194,7 @@ class TestMachinePathFromHref(unittest.TestCase):
                      "live tests need PYROOL_LIVE=1 plus a machine-scoped "
                      "drive credential (PYROOL_LIVE_MACHINE, "
                      "PYROOL_DRIVE_BASE, PYROOL_DRIVE_CREDENTIAL)")
-class TestLive(unittest.TestCase):
+class TestLive(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         from pyrool.files import DriveConfig
@@ -204,48 +204,51 @@ class TestLive(unittest.TestCase):
             auth_mode=os.environ.get("PYROOL_DRIVE_AUTH_MODE", "basic")),
             machine_id=os.environ["PYROOL_LIVE_MACHINE"])
 
-    def test_collection_and_object_roundtrip(self):
+    async def asyncTearDown(self):
+        await self.s.cfg.aclose()
+
+    async def test_collection_and_object_roundtrip(self):
         import time
         name = "pyrool-live-test-%d" % int(time.time())
         base = "/space/%s" % name
         try:
-            coll = self.s.collections.create(name, {"fields": [
+            coll = await self.s.collections.create(name, {"fields": [
                 {"name": "title", "type": {"kind": "string"}}]})
             self.assertEqual(coll["name"], name)
-            self.assertIn(name, [c["name"] for c in self.s.collections.list()])
+            self.assertIn(name, [c["name"] for c in await self.s.collections.list()])
 
             obj_path = f"{base}/probe.json"
-            obj = self.s.objects.create(obj_path, {"title": "one", "n": 1})
+            obj = await self.s.objects.create(obj_path, {"title": "one", "n": 1})
             self.assertEqual(obj["body"]["title"], "one")
 
-            patched = self.s.objects.patch(obj_path, {"n": 2, "extra": "x"})
+            patched = await self.s.objects.patch(obj_path, {"n": 2, "extra": "x"})
             self.assertEqual(patched["body"], {"title": "one", "n": 2,
                                                "extra": "x"})
 
-            self.assertIn(obj_path, self.s.objects.list(collection=name))
+            self.assertIn(obj_path, await self.s.objects.list(collection=name))
 
             moved = f"{base}/moved.json"
-            self.s.objects.move(obj_path, moved)
-            self.assertIsNone(self.s.objects.get(obj_path))
-            self.assertEqual(self.s.objects.get(moved)["body"]["n"], 2)
+            await self.s.objects.move(obj_path, moved)
+            self.assertIsNone(await self.s.objects.get(obj_path))
+            self.assertEqual((await self.s.objects.get(moved))["body"]["n"], 2)
 
-            self.s.objects.remove(moved)
-            self.assertIsNone(self.s.objects.get(moved))
+            await self.s.objects.remove(moved)
+            self.assertIsNone(await self.s.objects.get(moved))
 
-            self.s.collections.remove(name)
-            self.assertIsNone(self.s.collections.get(name))
+            await self.s.collections.remove(name)
+            self.assertIsNone(await self.s.collections.get(name))
         finally:
             # best-effort cleanup
             try:
-                self.s.collections.remove(name)
+                await self.s.collections.remove(name)
             except Exception:
                 pass
 
-    def test_create_conflict(self):
+    async def test_create_conflict(self):
         name = "pyrool-live-existing"
-        self.s.collections.create(name, {"fields": []})
+        await self.s.collections.create(name, {"fields": []})
         try:
             with self.assertRaises(Exception):
-                self.s.collections.create(name, {"fields": []})
+                await self.s.collections.create(name, {"fields": []})
         finally:
-            self.s.collections.replace(name, {"fields": []})
+            await self.s.collections.replace(name, {"fields": []})

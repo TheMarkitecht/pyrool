@@ -6,11 +6,11 @@ holds the request until something happens or ~45s pass, and each reply
 carries a fresh syncToken plus the events since the previous one. On
 409 the sync token is stale: reload the session and continue.
 
-Usage:
+Usage (inside a running event loop):
 
     unsubscribe = client.events.subscribe(listener)  # listener(dict event)
     ...
-    unsubscribe()   # stops the poll thread with the last listener
+    unsubscribe()   # stops the poll task with the last listener
 
 Event shapes (unknown types are dropped, matching the SDK):
 
@@ -26,18 +26,20 @@ Event shapes (unknown types are dropped, matching the SDK):
   (re)loaded.
 
 Documented deviations from the TypeScript SDK:
-- threads instead of async: one daemon poll thread while subscribed.
-- stop() unblocks the retry delay immediately, but an in-flight long
-  poll may take up to POLL_TIMEOUT_SECONDS to notice the stop.
+- asyncio instead of async/await SDK internals: one poll task per
+  subscription, started by the first subscribe() (which must be called
+  inside a running event loop). Listeners may be sync or async callables;
+  async ones are scheduled as tasks.
+- unsubscribe() cancels the poll task, so an in-flight long poll is cut
+  off immediately rather than waiting out POLL_TIMEOUT_SECONDS.
 - auth failures retry at AUTH_RETRY_SECONDS like the SDK; listener
   errors are swallowed only to the extent of keeping the loop alive.
 """
 
 from __future__ import annotations
 
-import json
-import threading
-import urllib.parse
+import asyncio
+import inspect
 
 POLL_TIMEOUT_SECONDS = 55.0
 RETRY_MAX_SECONDS = 5.0
@@ -111,18 +113,19 @@ def parse_sync_report(value):
 class RoolEventPoller:
     """Subscribes listeners to server events via long polling.
 
-    `poll(sync_token)` -> (status, parsed-json-or-bytes); a 200 reply is
-    a sync report, 409 means the sync token went stale. `get_session()`
-    -> the current session dict (used on start and after a 409).
+    `poll(sync_token)` -> (status, parsed-json-or-bytes), awaited; a 200
+    reply is a sync report, 409 means the sync token went stale.
+    `get_session()` -> the current session dict (used on start and after
+    a 409). Both callables must be awaitable. subscribe() must be called
+    inside a running event loop.
     """
 
     def __init__(self, poll, get_session):
         self._poll = poll
         self._get_session = get_session
         self._listeners = set()
-        self._thread = None
-        self._stop_event = threading.Event()
-        self._lock = threading.Lock()
+        self._task: asyncio.Task | None = None
+        self._stop_event: asyncio.Event | None = None
         self._current_error = None
 
     @property
@@ -130,110 +133,109 @@ class RoolEventPoller:
         return self._current_error
 
     def subscribe(self, listener):
-        """Register a listener; starts the poll thread with the first
-        one. Returns an unsubscribe function that stops the thread when
-        the last listener leaves."""
-        with self._lock:
-            self._listeners.add(listener)
-            started = self._thread is None
-            if started:
-                self._stop_event.clear()
-                self._thread = threading.Thread(
-                    target=self._run, name="rool-events", daemon=True)
-                self._thread.start()
+        """Register a listener; starts the poll task with the first one.
+        Returns an unsubscribe function that stops the task when the last
+        listener leaves."""
+        self._listeners.add(listener)
+        started = self._task is None
         if started:
-            # the first listener also receives the session event
-            pass
+            self._stop_event = asyncio.Event()
+            self._task = asyncio.get_running_loop().create_task(
+                self._run(), name="rool-events")
 
         def unsubscribe():
-            with self._lock:
-                self._listeners.discard(listener)
-                empty = not self._listeners
-                if empty:
-                    self._thread = None
-                    self._current_error = None
-            if empty:
+            self._listeners.discard(listener)
+            if not self._listeners:
+                self._current_error = None
                 self._stop()
 
         return unsubscribe
 
     def _stop(self):
-        self._stop_event.set()
-        self._current_error = None
+        task = self._task
+        self._task = None
+        if self._stop_event is not None:
+            self._stop_event.set()
+        if task is not None:
+            task.cancel()
 
     def _emit(self, event):
-        with self._lock:
-            listeners = list(self._listeners)
-        for listener in listeners:
+        for listener in list(self._listeners):
             try:
-                listener(event)
+                result = listener(event)
             except Exception:
                 pass
+            else:
+                if inspect.isawaitable(result):
+                    asyncio.get_running_loop().create_task(result)
 
-    def _wait(self, seconds):
-        return self._stop_event.wait(seconds)
+    async def _wait(self, seconds):
+        """Wait out a retry delay; True when the poller stopped first."""
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=seconds)
+            return True
+        except asyncio.TimeoutError:
+            return False
 
-    def _load_session(self):
+    async def _load_session(self):
         retry = FIRST_RETRY_SECONDS
-        while not self._stop_event.is_set():
+        while True:
             try:
-                session = self._get_session()
-                if self._stop_event.is_set():
-                    return None
+                session = await self._get_session()
                 self._emit({"type": "session", "session": session})
                 self._current_error = None
                 return session
+            except asyncio.CancelledError:
+                raise
             except Exception as error:
-                if self._stop_event.is_set():
-                    return None
                 self._current_error = error
                 status = getattr(error, "status", None)
-                if self._wait(AUTH_RETRY_SECONDS
-                              if _is_auth_shaped(status) else retry):
+                if await self._wait(AUTH_RETRY_SECONDS
+                                    if _is_auth_shaped(status) else retry):
                     return None
                 retry = min(retry * 2, RETRY_MAX_SECONDS)
-        return None
 
-    def _run(self):
-        session = self._load_session()
-        if session is None or self._stop_event.is_set():
-            self._thread = None
-            return
-        sync_token = session.get("syncToken")
-        retry = FIRST_RETRY_SECONDS
-        while not self._stop_event.is_set():
-            try:
-                status, payload = self._poll(sync_token)
-                if self._stop_event.is_set():
-                    break
-                if status == 409:
-                    session = self._get_session()
-                    if self._stop_event.is_set():
-                        break
-                    sync_token = session.get("syncToken")
-                    self._emit({"type": "session", "session": session})
+    async def _run(self):
+        try:
+            session = await self._load_session()
+            if session is None:
+                return
+            sync_token = session.get("syncToken")
+            retry = FIRST_RETRY_SECONDS
+            while True:
+                try:
+                    status, payload = await self._poll(sync_token)
+                    if status == 409:
+                        session = await self._get_session()
+                        sync_token = session.get("syncToken")
+                        self._emit({"type": "session", "session": session})
+                        self._current_error = None
+                        retry = FIRST_RETRY_SECONDS
+                        continue
+                    if status < 200 or status >= 300:
+                        raise SyncRequestError(
+                            status, f"Event request failed: {status}")
+                    report = parse_sync_report(payload)
+                    for event in report["events"]:
+                        self._emit(event)
+                    sync_token = report["syncToken"]
                     self._current_error = None
                     retry = FIRST_RETRY_SECONDS
-                    continue
-                if status < 200 or status >= 300:
-                    raise SyncRequestError(
-                        status, f"Event request failed: {status}")
-                report = parse_sync_report(payload)
-                if self._stop_event.is_set():
-                    break
-                for event in report["events"]:
-                    self._emit(event)
-                sync_token = report["syncToken"]
-                self._current_error = None
-                retry = FIRST_RETRY_SECONDS
-            except Exception as error:
-                if self._stop_event.is_set():
-                    break
-                self._current_error = error
-                status = getattr(error, "status", None)
-                if self._wait(AUTH_RETRY_SECONDS
-                              if _is_auth_shaped(status) else retry):
-                    break
-                retry = min(retry * 2, RETRY_MAX_SECONDS)
-        with self._lock:
-            self._thread = None
+                    # yield to the loop so a fast fake transport (or an
+                    # event storm) can't spin the task without a pause
+                    await asyncio.sleep(0)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    self._current_error = error
+                    status = getattr(error, "status", None)
+                    if await self._wait(AUTH_RETRY_SECONDS
+                                        if _is_auth_shaped(status) else retry):
+                        return
+                    retry = min(retry * 2, RETRY_MAX_SECONDS)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            # only clear our own slot; a replacement task may already exist
+            if self._task is asyncio.current_task():
+                self._task = None

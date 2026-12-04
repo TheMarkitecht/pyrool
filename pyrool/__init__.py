@@ -7,20 +7,24 @@ without Node. Covers only what the porting projects need so far:
 - auth: hosted browser sign-in + token refresh, sharing the same
   on-disk credential file (~/.config/rool/credentials-*.json) as Node tools
 - client: authenticated JSON requests against https://api.rool.dev
-- machine: machine summaries
+- machine: machine summaries + search (+ exec, models)
 - agents: list / get / create / delete agents on a machine
+- conversations: agent conversation API - create/list/prompt/follow/cancel
+  (ported from the SDK agents.js)
+- exec: run commands on a machine (framed stream, port of exec.js)
 - files: WebDAV drive API (ported from mcp-cowork; see files.py docstring)
 - structured: /space collections & objects over the drive API (ported
   from structured.js; see structured.py docstring)
 - email_access: user-level allowlist of external senders for the
-  machines' email addresses (port of email-access.js)
+  machines' email addresses (port of email-access.js), incl. watch()
 - events: long-polling event subscription (port of events.js),
   at client.events.subscribe(listener)
-- conversations: agent conversation API - create/list/prompt/follow/cancel
-  (ported from the SDK agents.js; see conversations.py docstring)
 
-Not ported (yet): exec, events, watchers, sharing, account management,
-machine images, email access, ACL. Extend along the same lines as needed.
+This package is asyncio-native: every network method is a coroutine
+(aiohttp transport); there are no threads. See README.md for usage.
+
+Not ported (yet): watchers, sharing, account management, machine
+images, ACL. Extend along the same lines as needed.
 """
 
 from .auth import (
@@ -37,9 +41,12 @@ from . import email_access
 from . import events
 from . import structured
 from .client import RoolClient
+from .email_access import EmailAccess
+from .files import DriveConfig
 from .machine import MachineAgents, RoolMachine
+from .structured import Structured
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "NodeAuth",
@@ -47,7 +54,11 @@ __all__ = [
     "RoolClient",
     "RoolMachine",
     "MachineAgents",
+    "Structured",
+    "DriveConfig",
+    "EmailAccess",
     "conversations",
+    "exec",
     "files",
     "structured",
     "email_access",

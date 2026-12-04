@@ -1,37 +1,42 @@
 # pyrool
 
 A small Python port of the Rool TypeScript SDK surface (`@rool-dev/sdk`
-5.6.8), extracted so several scripts in this repo can share it. Stdlib only;
-no third-party dependencies.
+5.6.8), extracted so several scripts in this repo can share it.
+
+**asyncio-native:** every network method is a coroutine and every stream
+is an async generator (aiohttp transport; `pip install aiohttp`). There
+are no threads anywhere in the package.
 
 ## Layout
 
 - `pyrool/auth.py` - browser sign-in + token refresh (port of `auth-node.js`
   and `auth-url.js`). Shares the credential file with Node SDK tools:
-  `~/.config/rool/credentials-<hash>.json`.
+  `~/.config/rool/credentials-<hash>.json`. `login()` and `get_tokens()`
+  are async.
 - `pyrool/client.py` - authenticated JSON requests to `https://api.rool.dev`
   (port of `client.js`: SDK/app headers, route-change retry, RoolProblem).
-- `pyrool/machine.py` - machine summaries and the agents API
+  `get_tokens` may be a sync or async callable. Reuses one aiohttp
+  session; finish with `await client.close()` (or `async with`).
+- `pyrool/machine.py` - machine summaries, search, and the agents API
   (`machine.js` + `agents.js`): list / get / create / delete, plus
-  `get_models`.
+  `get_models` and `search` / `search_all`.
 - `pyrool/conversations.py` - the conversations API (the other half of
   `agents.js`): create / list / rename conversations, turn history,
   `prompt` and the NDJSON `follow` run stream, `cancel`, agent
   instructions.
+- `pyrool/exec.py` + `Machine.exec()` / `Machine.exec_stream()` - run
+  commands on a machine, framed streaming output (port of `exec.js`).
 - `pyrool/files.py` - WebDAV drive API (ported from the mcp-cowork
   project; read / write / list / move / delete with ETag concurrency).
 - `pyrool/structured.py` - /space collections & objects over the drive
   API (port of `structured.js`).
-- `pyrool/exec.py` + `Machine.exec()` / `Machine.exec_stream()` - run
-  commands on a machine, framed streaming output (port of `exec.js`).
-- `Machine.search()` / `Machine.search_all()` - machine-wide search
-  over conversations, files and objects (port of `search.js`).
 - `pyrool/email_access.py` - user-level allowlist of external senders
   for the machines' email addresses (port of `email-access.js`): list /
   request_confirmation / remove / watch (via the events poller).
 - `pyrool/events.py` - long-polling event subscription (port of
   `events.js`), live at `client.events.subscribe(listener)`; also powers
-  `EmailAccess.watch()`.
+  `EmailAccess.watch()`. One poll task per subscription; `subscribe()`
+  must be called inside a running event loop.
 - `pyrool/problem.py` - `RoolProblem` (port of `problem.js`).
 
 ## Tests
@@ -39,7 +44,6 @@ no third-party dependencies.
 ```bash
 cd scripts-dev/pyrool
 python3 -m unittest discover -s tests -v          # offline suite (no network)
-PYROOL_LIVE=1 python3 -m unittest pyrool_live 2>/dev/null  # see below
 PYROOL_LIVE=1 python3 -m unittest discover -s tests -v     # includes live API tests
 ```
 
@@ -67,20 +71,42 @@ Drive/structured live tests need, in addition to `PYROOL_LIVE=1`:
 ## Usage
 
 ```python
-from pyrool import NodeAuth, RoolClient
+import asyncio
+from pyrool import NodeAuth, RoolClient, Structured, DriveConfig
 
-auth = NodeAuth()
-if not auth.is_authenticated():
-    auth.login("My tool")
-client = RoolClient(get_tokens=auth.get_tokens, app_name="My tool")
 
-machines = client.list_machines()["machines"]
-agent = client.machine(machines[0]["id"]).agents.create("my-agent", "You are ...")
+async def main():
+    auth = NodeAuth()
+    if not auth.is_authenticated():
+        await auth.login("My tool")          # opens the browser once
+    async with RoolClient(get_tokens=auth.get_tokens,
+                          app_name="My tool") as client:
+        machines = (await client.list_machines())["machines"]
+        machine = client.machine(machines[0]["id"])
 
-# structured (/space) needs the machine-scoped drive endpoint:
-from pyrool import Structured, DriveConfig
-s = Structured(DriveConfig(
-    api_base="https://api.rool.app/v2/machines/%s/dav/" % machines[0]["id"],
-    credential="user:password"), machine_id=machines[0]["id"])
-note = s.objects.create("/space/notes/demo.json", {"title": "demo"})
+        agent = await machine.agents.create("my-agent", "You are ...")
+
+        # prompt a conversation and follow the run
+        conv = machine.agents.conversations("my-agent")
+        state = await conv.create(name="demo")
+        await conv.prompt(state["id"], "hello")
+        await conv.follow(state["id"], print)    # streams run events
+
+        # run a command
+        result = await machine.exec("uname -a")
+
+        # structured (/space) needs the machine-scoped drive endpoint:
+        s = Structured(DriveConfig(
+            api_base="https://api.rool.app/v2/machines/%s/dav/"
+                     % machines[0]["id"],
+            credential="user:password"),
+            machine_id=machines[0]["id"])
+        try:
+            note = await s.objects.create("/space/notes/demo.json",
+                                          {"title": "demo"})
+        finally:
+            await s.cfg.aclose()
+
+
+asyncio.run(main())
 ```

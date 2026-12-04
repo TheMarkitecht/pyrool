@@ -6,9 +6,13 @@ route's reply is the machine's own output frames, passed on unread:
 [kind u8][length u32 BE][payload]. Kinds: 1 stdout, 2 stderr, 3 error
 (text), 4 exit (JSON).
 
+asyncio port: read_exec_stream is an async generator over an open aiohttp
+response; parse_exec_chunks is the core parser over any async iterable of
+byte chunks (usable directly in tests). collect_exec is async.
+
 Documented deviations from the TypeScript SDK:
-- no AbortSignal support (pass timeoutMs instead; the socket timeout acts
-  as a stall timeout).
+- no AbortSignal support (pass timeoutMs instead; the sock-read timeout
+  acts as a stall timeout).
 """
 
 from __future__ import annotations
@@ -32,10 +36,21 @@ def frame(kind: int, payload: bytes) -> bytes:
     return bytes([kind]) + len(payload).to_bytes(4, "big") + payload
 
 
-def read_exec_stream(chunks):
-    """Yield the command's output events as it is produced; the last event
-    is its exit. `chunks` is an iterable of byte chunks (an open urllib
-    response iterates bytes). Events:
+def response_chunks(response):
+    """Yield the response body as byte chunks as they arrive."""
+    async def _gen():
+        while True:
+            chunk = await response.content.readany()
+            if not chunk:
+                return
+            yield chunk
+    return _gen()
+
+
+async def parse_exec_chunks(chunks):
+    """Core frame parser over an async iterable of byte chunks. Yields
+    the command's output events as they are produced; the last event is
+    its exit. Events:
 
     - {"type": "stdout", "data": bytes} / {"type": "stderr", "data": bytes}
     - {"type": "exit", "exitCode": int, "durationMs": int}
@@ -49,7 +64,7 @@ def read_exec_stream(chunks):
     received = {STDOUT: 0, STDERR: 0}
     failure = None
 
-    for chunk in chunks:
+    async for chunk in chunks:
         pending += chunk
         while len(pending) >= 5:
             size = int.from_bytes(pending[1:5], "big")
@@ -84,7 +99,7 @@ def read_exec_stream(chunks):
                     else "The command's output ended before its exit")
 
 
-def collect_exec(events):
+async def collect_exec(events):
     """Consume output events and return
     {"exitCode", "stdout", "stderr", "durationMs"} as text, like the
     SDK's Machine.exec(). Decodes incrementally, so multi-byte UTF-8
@@ -92,7 +107,7 @@ def collect_exec(events):
     the events end without an exit."""
     buffers = {"stdout": b"", "stderr": b""}
     result = None
-    for event in events:
+    async for event in events:
         if event["type"] == "exit":
             result = {"exitCode": event["exitCode"],
                       "stdout": buffers["stdout"].decode("utf-8"),
