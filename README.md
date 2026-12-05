@@ -123,7 +123,7 @@ The SDK ships 24 modules. Status of each in pyrool:
 | `acl.js` | `acl.py` | `get()` only; `watch()` deliberately omitted (WatchedValue cache). |
 | `events.js` | `events.py` | long-poll loop as an asyncio task; threads instead of TS async. |
 
-**Not ported (no pyrool consumer needs them yet):**
+**Not ported yet:**
 
 | TS module | What it is | Port when |
 |---|---|---|
