@@ -15,6 +15,8 @@ import unittest
 from pyrool import dav as files
 from pyrool.dav import DriveConfig, DriveError
 
+LIVE = os.environ.get("PYROOL_LIVE") == "1"
+
 
 def raises_drive_error(fn, *a, **kw):
     try:
@@ -133,14 +135,7 @@ class TestEtag(unittest.TestCase):
             self.assertEqual(files.extract_etag(xml), want, xml[:30])
 
 
-@unittest.skipUnless(
-    os.environ.get("PYROOL_LIVE") == "1"
-    and os.environ.get("PYROOL_DRIVE_CREDENTIAL")
-    and (os.environ.get("PYROOL_DRIVE_BASE")
-         or os.environ.get("PYROOL_TEST_MACHINE")),
-    "live drive tests need PYROOL_LIVE=1, PYROOL_DRIVE_CREDENTIAL, and "
-    "PYROOL_DRIVE_BASE or PYROOL_TEST_MACHINE (the endpoint is derived "
-    "from the machine id when PYROOL_DRIVE_BASE is absent)")
+@unittest.skipUnless(LIVE, "set PYROOL_LIVE=1 to run live API tests")
 class TestLive(unittest.IsolatedAsyncioTestCase):
     """Self-service drive tests against the real endpoints.
 
