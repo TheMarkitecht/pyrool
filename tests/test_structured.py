@@ -87,7 +87,7 @@ def entry(path, etag='"e"', kind="file", size=2):
                        "readableBy": ["resource-owner"],
                        "writableBy": ["resource-owner"]},
             "kind": kind, "size": size,
-            "contentType": "application/json"}
+            "content_type": "application/json"}
 
 
 def file_info(path, body, etag='"e"'):
@@ -135,9 +135,9 @@ class TestCollections(unittest.IsolatedAsyncioTestCase):
         write_call = files.calls[0]
         self.assertEqual(write_call[0], "write")
         self.assertEqual(write_call[1], "/space/notes/.schema.json")
-        self.assertEqual(write_call[2]["ifNoneMatch"], "*")
-        self.assertTrue(write_call[2]["createParents"])
-        self.assertEqual(write_call[2]["contentType"], "application/json")
+        self.assertEqual(write_call[2]["if_none_match"], "*")
+        self.assertTrue(write_call[2]["create_parents"])
+        self.assertEqual(write_call[2]["content_type"], "application/json")
 
     async def test_replace_collection_uses_current_etag(self):
         state, files = make_state()
@@ -148,7 +148,7 @@ class TestCollections(unittest.IsolatedAsyncioTestCase):
             200, {"ETag": '"new"'}, NOTE_SCHEMA_BYTES)
         await state.collections.replace("notes", SCHEMA)
         write_call = files.calls[1]
-        self.assertEqual(write_call[2]["ifMatch"], '"old"')
+        self.assertEqual(write_call[2]["if_match"], '"old"')
 
     async def test_get_collection_missing_returns_none(self):
         state, files = make_state()
@@ -228,7 +228,7 @@ class TestObjects(unittest.IsolatedAsyncioTestCase):
         created = await state.objects.create("/space/n/a.json",
                                              {"text": "hi"})
         self.assertEqual(created["body"], {"text": "hi"})
-        self.assertEqual(files.calls[0][2]["ifNoneMatch"], "*")
+        self.assertEqual(files.calls[0][2]["if_none_match"], "*")
 
         files.replies[("stat", "/space/n/a.json")] = \
             entry("/space/n/a.json", '"1"')
@@ -236,7 +236,7 @@ class TestObjects(unittest.IsolatedAsyncioTestCase):
             200, {"ETag": '"1"'}, b'{"text": "yo"}')
         await state.objects.replace("/space/n/a.json", {"text": "yo"})
         writes = [c for c in files.calls if c[0] == "write"]
-        self.assertEqual(writes[-1][2]["ifMatch"], '"1"')
+        self.assertEqual(writes[-1][2]["if_match"], '"1"')
 
         # patch reads current, writes, then reads again: queue both
         files.replies[("read", "/space/n/a.json")] = [
@@ -248,7 +248,7 @@ class TestObjects(unittest.IsolatedAsyncioTestCase):
         # pre-write etag
         writes = [c for c in files.calls if c[0] == "write"]
         self.assertEqual(writes[-1][2]["body"], b'{"text": "yes", "add": 2}')
-        self.assertEqual(writes[-1][2]["ifMatch"], '"1"')
+        self.assertEqual(writes[-1][2]["if_match"], '"1"')
         self.assertEqual(patched["body"], {"text": "yes", "add": 2})
 
     async def test_move_and_remove_use_etags(self):
@@ -266,13 +266,13 @@ class TestObjects(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(moved["path"], "/space/n/b.json")
         move_call = files.calls[1]
         self.assertEqual(move_call[0], "move")
-        self.assertEqual(move_call[2]["ifMatch"], '"m1"')
+        self.assertEqual(move_call[2]["if_match"], '"m1"')
         self.assertFalse(move_call[2]["overwrite"])
 
         await state.objects.remove("/space/n/b.json")
         remove_call = files.calls[4]
         self.assertEqual(remove_call[0], "delete")
-        self.assertEqual(remove_call[2]["ifMatch"], '"m2"')
+        self.assertEqual(remove_call[2]["if_match"], '"m2"')
 
     async def test_remove_multiple(self):
         state, files = make_state()

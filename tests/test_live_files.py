@@ -93,12 +93,14 @@ class TestLiveFiles(unittest.IsolatedAsyncioTestCase):
             await files.write(path, f"payload2 {self.tag}",
                               {"content_type": "text/plain"})
             for _ in range(150):
-                if any(path in c.get("changed", []) for c in changes):
+                # ignore the initial-sync event (reset: true, TS reconcile)
+                if any(path in c.get("changed", [])
+                       for c in changes if not c.get("reset")):
                     break
                 await asyncio.sleep(0.2)
             self.assertTrue(any(path in c.get("changed", [])
-                                for c in changes),
-                            f"no change event observed: {changes}")
+                                for c in changes if not c.get("reset")),
+                            f"no incremental change event observed: {changes}")
             self.assertEqual(files.tree.etag(path),
                              (await files.stat(path))["etag"])
         finally:

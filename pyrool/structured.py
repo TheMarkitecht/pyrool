@@ -215,8 +215,8 @@ class MachineStructured:
         await self.files.write(
             path, _serialize_json_object(
                 definition, f"Collection {name}"),
-            {"contentType": "application/json", "createParents": True,
-             "ifNoneMatch": "*", "signal": options.get("signal")})
+            {"content_type": "application/json", "create_parents": True,
+             "if_none_match": "*", "signal": options.get("signal")})
         return collection_from_file(
             await self.read_file(path, options.get("signal")))
 
@@ -227,7 +227,7 @@ class MachineStructured:
         await self.files.write(
             path, _serialize_json_object(
                 definition, f"Collection {name}"),
-            {"contentType": "application/json", "ifMatch": etag,
+            {"content_type": "application/json", "if_match": etag,
              "signal": options.get("signal")})
         return collection_from_file(
             await self.read_file(path, options.get("signal")))
@@ -274,7 +274,7 @@ class MachineStructured:
         require_object_path(path)
         await self.files.write(
             path, _serialize_json_object(body, f"Object {path}"),
-            {"contentType": "application/json", "ifNoneMatch": "*",
+            {"content_type": "application/json", "if_none_match": "*",
              "signal": options.get("signal")})
         return object_from_file(
             await self.read_file(path, options.get("signal")))
@@ -285,7 +285,7 @@ class MachineStructured:
         etag = await self.etag(path, options.get("signal"))
         await self.files.write(
             path, _serialize_json_object(body, f"Object {path}"),
-            {"contentType": "application/json", "ifMatch": etag,
+            {"content_type": "application/json", "if_match": etag,
              "signal": options.get("signal")})
         return object_from_file(
             await self.read_file(path, options.get("signal")))
@@ -302,8 +302,8 @@ class MachineStructured:
                 body[key] = value
         await self.files.write(
             path, _serialize_json_object(body, f"Object {path}"),
-            {"contentType": "application/json",
-             "ifMatch": current["etag"],
+            {"content_type": "application/json",
+             "if_match": current["etag"],
              "signal": options.get("signal")})
         return object_from_file(
             await self.read_file(path, options.get("signal")))
@@ -314,7 +314,7 @@ class MachineStructured:
         require_object_path(destination)
         source_etag = await self.etag(source, options.get("signal"))
         await self.files.move(source, destination,
-                              {"ifMatch": source_etag,
+                              {"if_match": source_etag,
                                "overwrite": options.get("overwrite", False),
                                "signal": options.get("signal")})
         return object_from_file(
@@ -323,7 +323,7 @@ class MachineStructured:
     async def remove_object(self, path: str, options: dict) -> None:
         require_object_path(path)
         etag = await self.etag(path, options.get("signal"))
-        await self.files.delete(path, {"ifMatch": etag,
+        await self.files.delete(path, {"if_match": etag,
                                        "signal": options.get("signal")})
 
     async def remove_multiple_objects(self, paths: list,
@@ -351,7 +351,7 @@ class MachineStructured:
         try:
             return {"index": index,
                     "path": path,
-                    "ifMatch": await self.etag(path, options.get("signal"))}
+                    "if_match": await self.etag(path, options.get("signal"))}
         except Exception as exc:
             results[index] = {"ok": False, "path": path, "error": exc}
             return None
