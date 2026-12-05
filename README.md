@@ -1,64 +1,106 @@
 # pyrool
 
-A small Python port of the Rool TypeScript SDK surface (`@rool-dev/sdk`
-5.6.8), extracted so several scripts in this repo can share it.
+Project home:  https://github.com/TheMarkitecht/pyrool
 
-**asyncio-native:** every network method is a coroutine and every stream
-is an async generator (aiohttp transport; `pip install aiohttp`). There
-are no threads anywhere in the package.
+A Python port of the Rool TypeScript SDK surface v5.6.8 at:
+    https://github.com/rool-dev/rool-js
+for the fantastic privacy-first Rool AI engine at:
+    https://rool.dev
 
-## Layout
+Author: Mark Hubbard a.k.a. TheMarkitecht (with AI assistance)
 
-- `pyrool/auth.py` - browser sign-in + token refresh (port of `auth-node.js`
-  and `auth-url.js`). Shares the credential file with Node SDK tools:
-  `~/.config/rool/credentials-<hash>.json`. `login()` and `get_tokens()`
-  are async.
-- `pyrool/client.py` - authenticated JSON requests to `https://api.rool.dev`
-  (port of `client.js`: SDK/app headers, route-change retry, RoolProblem).
-  `get_tokens` may be a sync or async callable. Reuses one aiohttp
-  session; finish with `await client.close()` (or `async with`).
-- `pyrool/machine.py` - machine summaries, search, and the agents API
-  (`machine.js` + `agents.js`): list / get / create / delete, plus
-  `get_models` and `search` / `search_all`.
-- `pyrool/conversations.py` - the conversations API (the other half of
-  `agents.js`): create / list / rename conversations, turn history,
-  `prompt` and the NDJSON `follow` run stream, `cancel`, agent
-  instructions.
-- `pyrool/exec.py` + `Machine.exec()` / `Machine.exec_stream()` - run
-  commands on a machine, framed streaming output (port of `exec.js`).
-- `pyrool/files.py` - `machine.files`: the SDK's file APIs (faithful
-  port of `files.js` SyncedMachineFiles) over the OAuth client
-  transport against the machine-scoped DAV endpoint. read / read_multiple
-  (multipart REPORT) / write / delete / delete_multiple / stat / list /
-  create_directory / move / copy / options / get_storage_usage, plus the
-  watcher: `watch()` long-polls sync-collection REPORTs
-  (`Prefer: wait=30`), keeps `machine.files.tree` (a `SyncedFileTree`)
-  in step, and emits `{reset, changed, deleted}` change sets to
-  subscribers; invalid tokens resync, errors back off 250ms to 5s (60s
-  for auth failures). `machine.unwatch()` stops it.
-- `pyrool/structured.py` - `machine.collections` / `machine.objects`:
-  /space collections & objects built on machine.files (faithful port of
-  `structured.js`, including `spaceEntries` - listings come from the
-  tree while watching - and the 413-splitting multipart reader).
-- `pyrool/dav.py` - NARROW retained module: generic DAV over a
-  dedicated WebDAV credential (`DriveConfig`, read/write, the legacy
-  `SyncedFiles` watcher), aimed at the EXTERNAL files host. Not the SDK
-  path; kept for tools that must use credential auth. See the
-  Endpoints section for the audience boundary.
-- `pyrool/email_access.py` - user-level allowlist of external senders
-  for the machines' email addresses (port of `email-access.js`): list /
-  request_confirmation / remove / watch (via the events poller).
-- `pyrool/acl.py` - `client.acl.get()` - the signed-in user's capability
-  matrix (GET /v2/acl, port of `acl.js` get()): global / per-account /
-  per-machine actions. Read-only pre-checks for scripts ("may I exec on
-  this machine?"); not a sharing API. The SDK's `watch()` variant is
-  deliberately omitted (a WatchedValue cache; scripts just re-call
-  `get()` - see the watched-value assessment in the chat log).
-- `pyrool/events.py` - long-polling event subscription (port of
-  `events.js`), live at `client.events.subscribe(listener)`; also powers
-  `EmailAccess.watch()`. One poll task per subscription; `subscribe()`
-  must be called inside a running event loop.
-- `pyrool/problem.py` - `RoolProblem` (port of `problem.js`).
+pyrool is released under the same license as the company's official
+Rool TypeScript SDK v5.6.8; see 'License' section below for terms.
+
+## License
+
+MIT License
+
+Copyright (c) 2026 Mark Hubbard, a.k.a. "TheMarkitecht"
+http://www.TheMarkitecht.com
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+## Contact
+
+Send donations, praise, curses, and the occasional question to: Mark-ate-TheMarkitecht-dote-com
+although the project is unlikely to get much
+attention from its author due to time constraints.
+
+I also appear from time to time in Rool's official Discord server:  @cb7mark_70777_24285
+
+## Contributing
+
+Pull Requests are welcome, although the project is unlikely to get much
+attention from its author due to time constraints.
+
+Anyone who wants to package up this project for distribution on PyPi or elsewhere in
+the Python community, go right ahead.  Please send me a link; I'd enjoy seeing that.
+
+## Usage
+
+pyrool ships with a small demo `new-agent.py`; it's a tool to provision a
+new "agent" on your Rool machine.  Unfortunately that particular tool might be obsolete now,
+but it illustrates roughly the following pattern:
+
+
+```python
+import asyncio
+from pyrool import NodeAuth, RoolClient
+
+
+async def main():
+    auth = NodeAuth()
+    if not auth.is_authenticated():
+        await auth.login("My tool")          # opens the browser once
+    async with RoolClient(get_tokens=auth.get_tokens,
+                          app_name="My tool") as client:
+        machines = (await client.list_machines())["machines"]
+        machine = client.machine(machines[0]["id"])
+
+        agent = await machine.agents.create("my-agent", "You are ...")
+
+        # prompt a conversation and follow the run
+        conv = machine.agents.conversations("my-agent")
+        state = await conv.create(name="demo")
+        await conv.prompt(state["id"], "hello")
+        await conv.follow(state["id"], print)    # streams run events
+
+        # run a command
+        result = await machine.exec("uname -a")
+
+        # files + structured: the SDK path (OAuth, machine-scoped DAV)
+        await machine.files.write("/rool-drive/Notes/demo.txt", "hi",
+                                  {"create_parents": True})
+        await machine.collections.create(
+            "notes", {"fields": [{"name": "title",
+                                  "type": {"kind": "string"}}]})
+        await machine.objects.create("/space/notes/demo.json",
+                                     {"title": "demo"})
+        for entry in machine.files.tree.list("/space", recursive=True):
+            print(entry["path"])
+        machine.unwatch()   # if you started machine.files.watch()
+
+
+asyncio.run(main())
+```
+
 
 ## Coverage vs `@rool-dev/sdk` 5.6.8
 
@@ -199,6 +241,12 @@ shell commands on the VM, and the conversations test prompts the
 selected agent. Don't point it at a machine where a demo-object
 collision matters.
 
+## Threading
+
+**asyncio-native:** every network method is a coroutine and every stream
+is an async generator (aiohttp transport; `pip install aiohttp`). There
+are no threads anywhere in the package.
+
 ## Endpoints (important)
 
 - `https://<host>.files.rool.cloud/` - the external files endpoint; its
@@ -209,45 +257,63 @@ collision matters.
   `machine.collections` / `machine.objects` use, over the OAuth
   session - no drive credential needed.
 
-## Usage
+## Layout
 
-```python
-import asyncio
-from pyrool import NodeAuth, RoolClient
+- `pyrool/auth.py` - browser sign-in + token refresh (port of `auth-node.js`
+  and `auth-url.js`). Shares the credential file with Node SDK tools:
+  `~/.config/rool/credentials-<hash>.json`. `login()` and `get_tokens()`
+  are async.
+- `pyrool/client.py` - authenticated JSON requests to `https://api.rool.dev`
+  (port of `client.js`: SDK/app headers, route-change retry, RoolProblem).
+  `get_tokens` may be a sync or async callable. Reuses one aiohttp
+  session; finish with `await client.close()` (or `async with`).
+- `pyrool/machine.py` - machine summaries, search, and the agents API
+  (`machine.js` + `agents.js`): list / get / create / delete, plus
+  `get_models` and `search` / `search_all`.
+- `pyrool/conversations.py` - the conversations API (the other half of
+  `agents.js`): create / list / rename conversations, turn history,
+  `prompt` and the NDJSON `follow` run stream, `cancel`, agent
+  instructions.
+- `pyrool/exec.py` + `Machine.exec()` / `Machine.exec_stream()` - run
+  commands on a machine, framed streaming output (port of `exec.js`).
+- `pyrool/files.py` - `machine.files`: the SDK's file APIs (faithful
+  port of `files.js` SyncedMachineFiles) over the OAuth client
+  transport against the machine-scoped DAV endpoint. read / read_multiple
+  (multipart REPORT) / write / delete / delete_multiple / stat / list /
+  create_directory / move / copy / options / get_storage_usage, plus the
+  watcher: `watch()` long-polls sync-collection REPORTs
+  (`Prefer: wait=30`), keeps `machine.files.tree` (a `SyncedFileTree`)
+  in step, and emits `{reset, changed, deleted}` change sets to
+  subscribers; invalid tokens resync, errors back off 250ms to 5s (60s
+  for auth failures). `machine.unwatch()` stops it.
+- `pyrool/structured.py` - `machine.collections` / `machine.objects`:
+  /space collections & objects built on machine.files (faithful port of
+  `structured.js`, including `spaceEntries` - listings come from the
+  tree while watching - and the 413-splitting multipart reader).
+- `pyrool/dav.py` - NARROW retained module: generic DAV over a
+  dedicated WebDAV credential (`DriveConfig`, read/write, the legacy
+  `SyncedFiles` watcher), aimed at the EXTERNAL files host. Not the SDK
+  path; kept for tools that must use credential auth. See the
+  Endpoints section for the audience boundary.
+- `pyrool/email_access.py` - user-level allowlist of external senders
+  for the machines' email addresses (port of `email-access.js`): list /
+  request_confirmation / remove / watch (via the events poller).
+- `pyrool/acl.py` - `client.acl.get()` - the signed-in user's capability
+  matrix (GET /v2/acl, port of `acl.js` get()): global / per-account /
+  per-machine actions. Read-only pre-checks for scripts ("may I exec on
+  this machine?"); not a sharing API. The SDK's `watch()` variant is
+  deliberately omitted (a WatchedValue cache; scripts just re-call
+  `get()` - see the watched-value assessment in the chat log).
+- `pyrool/events.py` - long-polling event subscription (port of
+  `events.js`), live at `client.events.subscribe(listener)`; also powers
+  `EmailAccess.watch()`. One poll task per subscription; `subscribe()`
+  must be called inside a running event loop.
+- `pyrool/problem.py` - `RoolProblem` (port of `problem.js`).
 
 
-async def main():
-    auth = NodeAuth()
-    if not auth.is_authenticated():
-        await auth.login("My tool")          # opens the browser once
-    async with RoolClient(get_tokens=auth.get_tokens,
-                          app_name="My tool") as client:
-        machines = (await client.list_machines())["machines"]
-        machine = client.machine(machines[0]["id"])
+## Final Word
 
-        agent = await machine.agents.create("my-agent", "You are ...")
+I hope you enjoy this software. If you enhance it, port it to another environment,
+or just use it in your project etc., by all means let me know.
 
-        # prompt a conversation and follow the run
-        conv = machine.agents.conversations("my-agent")
-        state = await conv.create(name="demo")
-        await conv.prompt(state["id"], "hello")
-        await conv.follow(state["id"], print)    # streams run events
-
-        # run a command
-        result = await machine.exec("uname -a")
-
-        # files + structured: the SDK path (OAuth, machine-scoped DAV)
-        await machine.files.write("/rool-drive/Notes/demo.txt", "hi",
-                                  {"create_parents": True})
-        await machine.collections.create(
-            "notes", {"fields": [{"name": "title",
-                                  "type": {"kind": "string"}}]})
-        await machine.objects.create("/space/notes/demo.json",
-                                     {"title": "demo"})
-        for entry in machine.files.tree.list("/space", recursive=True):
-            print(entry["path"])
-        machine.unwatch()   # if you started machine.files.watch()
-
-
-asyncio.run(main())
-```
+*TheMarkitecht*
