@@ -15,6 +15,11 @@ try:
 except ImportError:
     from fake_server import FakeAPI, client_for
 
+try:
+    from tests._live import live_client, resolve_machine_id
+except ImportError:  # discover -s tests puts tests/ on sys.path
+    from _live import live_client, resolve_machine_id
+
 from pyrool.email_access import EmailAccess
 
 ADDRESS = {"id": "ea1", "email": "friend@example.com",
@@ -152,17 +157,8 @@ class TestWatch(unittest.IsolatedAsyncioTestCase):
                      "live tests need PYROOL_LIVE=1")
 class TestLive(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        from pyrool import NodeAuth
-        from pyrool.client import RoolClient
-        auth = NodeAuth()
-        if not auth.is_authenticated():
-            await auth.login("pyrool tests")
-        self.client = RoolClient(get_tokens=auth.get_tokens,
-                                 app_name="pyrool tests")
+        self.client = await live_client(self, "pyrool tests")
         self.access = EmailAccess(self.client)
-
-    async def asyncTearDown(self):
-        await self.client.close()
 
     async def test_list_returns_addresses(self):
         addresses = await self.access.list()
