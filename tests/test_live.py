@@ -25,17 +25,8 @@ LIVE = os.environ.get("PYROOL_LIVE") == "1"
 @unittest.skipUnless(LIVE, "set PYROOL_LIVE=1 to run live API tests")
 class TestLive(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        auth = NodeAuth()
-        if not auth.is_authenticated():
-            print("\nNo Rool session; a browser window will open for sign-in...",
-                  flush=True)
-            await auth.login("pyrool live tests")
-        self.client = RoolClient(get_tokens=auth.get_tokens,
-                                 app_name="pyrool-tests")
+        self.client = await live_client(self)
         self.machine_id = await resolve_machine_id(self.client)
-
-    async def asyncTearDown(self):
-        await self.client.close()
 
     async def _machine_rows(self):
         machines = await self.client.list_machines()
@@ -81,13 +72,7 @@ class TestLiveWebdavCredentials(unittest.IsolatedAsyncioTestCase):
     with machine.webdavCredentials.create (an editor/owner)."""
 
     async def asyncSetUp(self):
-        auth = NodeAuth()
-        if not auth.is_authenticated():
-            print("\nNo Rool session; a browser window will open for sign-in...",
-                  flush=True)
-            await auth.login("pyrool live tests")
-        self.client = RoolClient(get_tokens=auth.get_tokens,
-                                 app_name="pyrool-tests")
+        self.client = await live_client(self)
         machine_id = await resolve_machine_id(self.client)
         self.machine = self.client.machine(machine_id)
         self.created = None
@@ -99,7 +84,6 @@ class TestLiveWebdavCredentials(unittest.IsolatedAsyncioTestCase):
                     self.created["id"])
             except Exception:
                 pass
-        await self.client.close()
 
     async def test_create_roundtrip_revoke(self):
         import time

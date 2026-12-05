@@ -233,9 +233,6 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
         machine_id = await resolve_machine_id(self.client)
         self.machine = RoolMachine(self.client, machine_id)
 
-    async def asyncTearDown(self):
-        await self.client.close()
-
     async def test_exec_true(self):
         result = await self.machine.exec("echo rool-exec-probe")
         self.assertEqual(result["exitCode"], 0)

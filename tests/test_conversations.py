@@ -15,6 +15,11 @@ try:
 except ImportError:
     from fake_server import FakeAPI, client_for
 
+try:
+    from tests._live import live_client, resolve_machine_id
+except ImportError:  # discover -s tests puts tests/ on sys.path
+    from _live import live_client, resolve_machine_id
+
 from pyrool.conversations import parse_run_event
 
 BASE = "/v2/machines/m1/agents/my-agent/conversations"
@@ -237,20 +242,9 @@ class TestModels(unittest.IsolatedAsyncioTestCase):
                      "live tests need PYROOL_LIVE=1 and a signed-in session")
 class TestLive(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        from pyrool import NodeAuth
-        self.auth = NodeAuth()
-        if not self.auth.is_authenticated():
-            await self.auth.login("pyrool live tests")
-        self.client = None
-
-    async def asyncTearDown(self):
-        if self.client is not None:
-            await self.client.close()
+        self.client = await live_client(self, "pyrool-live")
 
     async def test_roundtrip_conversation(self):
-        from pyrool.client import RoolClient
-        self.client = RoolClient(get_tokens=self.auth.get_tokens,
-                                 app_name="pyrool-live")
         machine_id = await resolve_machine_id(self.client)
         machine = self.client.machine(machine_id)
         agent_id = os.environ.get("PYROOL_LIVE_AGENT", "rool")

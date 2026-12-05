@@ -156,14 +156,7 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
     """
 
     async def asyncSetUp(self):
-        from pyrool import NodeAuth, RoolClient
-        auth = NodeAuth()
-        if not auth.is_authenticated():
-            print("\nNo Rool session; a browser window will open for "
-                  "sign-in...", flush=True)
-            await auth.login("pyrool live tests")
-        self.client = RoolClient(get_tokens=auth.get_tokens,
-                                 app_name="pyrool-tests")
+        self.client = await live_client(self)
         machine_id = await resolve_machine_id(self.client)
         self.machine = self.client.machine(machine_id)
         self.machine_id = machine_id
@@ -175,7 +168,6 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
                 await self.machine.webdav_credentials_revoke(self.cred["id"])
             except Exception:
                 pass
-        await self.client.close()
 
     async def _credential_cfg(self):
         import time

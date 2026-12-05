@@ -121,13 +121,7 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         import time
-        from pyrool import NodeAuth
-        auth = NodeAuth()
-        if not auth.is_authenticated():
-            await auth.login("pyrool tests")
-        from pyrool.client import RoolClient
-        self.client = RoolClient(get_tokens=auth.get_tokens,
-                                 app_name="pyrool tests")
+        self.client = await live_client(self, "pyrool tests")
         try:
             machine_id = await resolve_machine_id(self.client)
         except RuntimeError:
