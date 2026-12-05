@@ -142,59 +142,104 @@ class TestEtag(unittest.TestCase):
     "PYROOL_DRIVE_BASE or PYROOL_TEST_MACHINE (the endpoint is derived "
     "from the machine id when PYROOL_DRIVE_BASE is absent)")
 class TestLive(unittest.IsolatedAsyncioTestCase):
+    """Self-service drive tests against the real endpoints.
+
+    Mints a WebDAV credential through the API (like
+    TestLiveWebdavCredentials in test_live.py) and uses it for the
+    EXTERNAL-host roundtrips - the audience API-created credentials
+    work on. The watcher test drives dav.SyncedFiles against the real
+    machine-scoped endpoint over the OAuth client transport
+    (request_fn injection, as in the offline tests): the external host
+    does not serve sync-collection REPORTs (verified live: 404) and
+    credential auth is rejected on the machine-scoped endpoint. Needs
+    no PYROOL_DRIVE_* environment - only PYROOL_LIVE=1 and a session.
+    """
+
     async def asyncSetUp(self):
-        machine_id = os.environ.get("PYROOL_TEST_MACHINE", "")
-        base = os.environ.get("PYROOL_DRIVE_BASE")
-        if not base:
-            base = ("https://api.rool.dev/v2/machines/"
-                    f"{machine_id}/dav/")
-        elif machine_id and machine_id not in base:
-            raise AssertionError(
-                f"PYROOL_DRIVE_BASE {base} does not match pinned machine "
-                f"{machine_id} - ids are case-sensitive")
-        self.cfg = DriveConfig(
-            api_base=base,
-            credential=os.environ["PYROOL_DRIVE_CREDENTIAL"],
-            auth_mode=os.environ.get("PYROOL_DRIVE_AUTH_MODE", "basic"))
+        from pyrool import NodeAuth, RoolClient
+        auth = NodeAuth()
+        if not auth.is_authenticated():
+            print("\nNo Rool session; a browser window will open for "
+                  "sign-in...", flush=True)
+            await auth.login("pyrool live tests")
+        self.client = RoolClient(get_tokens=auth.get_tokens,
+                                 app_name="pyrool-tests")
+        machine_id = os.environ.get("PYROOL_TEST_MACHINE")
+        if not machine_id:
+            machines = await self.client.list_machines()
+            rows = (machines.get("machines", machines)
+                    if isinstance(machines, dict) else machines)
+            machine_id = rows[0]["id"]
+        self.machine = self.client.machine(machine_id)
+        self.machine_id = machine_id
+        self.cred = None
 
     async def asyncTearDown(self):
-        await self.cfg.aclose()
+        if self.cred:
+            try:
+                await self.machine.webdav_credentials_revoke(self.cred["id"])
+            except Exception:
+                pass
+        await self.client.close()
+
+    async def _credential_cfg(self):
+        import time
+        self.cred = await self.machine.webdav_credentials_create(
+            f"pyrool-dav-live-{int(time.time())}")
+        return DriveConfig(
+            api_base=self.cred["url"],
+            credential=f"{self.cred['username']}:{self.cred['password']}",
+            auth_mode="basic")
 
     async def test_write_read_roundtrip(self):
-        rel = "pyrool-live-test/roundtrip.txt"
-        payload = b"pyrool live " + os.urandom(8)
-        await files.write_file(self.cfg, rel, payload)
-        self.assertEqual(await files.read_file(self.cfg, rel), payload)
+        cfg = await self._credential_cfg()
+        try:
+            rel = "pyrool-dav-live/roundtrip.txt"
+            payload = b"pyrool live " + os.urandom(8)
+            await files.write_file(cfg, rel, payload)
+            self.assertEqual(await files.read_file(cfg, rel), payload)
+        finally:
+            await cfg.aclose()
 
     async def test_watch_initial_sync_against_real_endpoint(self):
-        # requires a machine-scoped PYROOL_DRIVE_BASE (the external files
-        # host does not serve sync-collection REPORTs)
-        from pyrool.dav import SyncedFiles
-        machine_id = os.environ.get("PYROOL_TEST_MACHINE", "")
-        if not machine_id:
-            self.skipTest("PYROOL_TEST_MACHINE not set")
-        sync = SyncedFiles(self.cfg, machine_id)
+        import asyncio
+        from pyrool.files import sync_collection_body
+
+        async def request_fn(token, wait_seconds):
+            headers = {"Content-Type": "application/xml; charset=utf-8",
+                       "Depth": "infinity"}
+            if wait_seconds:
+                headers["Prefer"] = f"wait={wait_seconds}"
+            status, _, body = await self.client.request(
+                self.machine.files.href(), "REPORT",
+                body=sync_collection_body(token),
+                extra_headers=headers)
+            return status, body
+
+        sync = files.SyncedFiles(None, self.machine_id,
+                                 request_fn=request_fn)
         await sync.watch()
         try:
             self.assertTrue(sync.is_watching)
             self.assertIsNone(sync.watch_error)
             # the initial sync populated the tree with the drive roots
-            paths = [e["path"] for e in sync.tree.list(recursive=False,
-                                                       path="")]
-            self.assertTrue(paths, "initial sync produced an empty tree")
+            paths = [e["path"] for e in sync.tree.list()]
+            self.assertIn("/rool-drive", paths)
+            self.assertIn("/space", paths)
         finally:
             sync.unwatch()
+            await asyncio.sleep(0.1)  # let the cancelled loop settle
 
     async def test_missing_file_maps_to_not_found(self):
+        cfg = await self._credential_cfg()
         try:
-            await files.read_file(self.cfg,
-                                  "pyrool-live-test/definitely-missing.bin")
-        except DriveError as exc:
-            p = exc.payload
-        else:
-            p = None
-        self.assertIsNotNone(p)
-        self.assertEqual(p.get("error"), "rool_api_not_found")
+            with self.assertRaises(DriveError) as caught:
+                await files.read_file(
+                    cfg, "pyrool-dav-live/definitely-missing.bin")
+            self.assertEqual(caught.exception.payload.get("error"),
+                             "rool_api_not_found")
+        finally:
+            await cfg.aclose()
 
 
 # --- Part C: sync-collection watcher (port of files.js SyncedMachineFiles) --
