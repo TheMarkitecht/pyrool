@@ -119,14 +119,14 @@ cannot reach. Sign in on a browser-equipped host, then copy its
 path), or set `PYROOL_CREDENTIALS=<path>` to point at the transferred
 file. The sign-in URL is printed to stderr either way.
 
-After the 2026-12-04 refactor the SDK-surface live tests (files,
-collections/objects, search fixtures) run on the OAuth session alone -
-no drive credential needed. The retained `dav.py` live tests (external
-host, legacy `SyncedFiles`) are the only ones that still use a
-credential; they need, in addition to `PYROOL_LIVE=1`:
+Every live test is self-service: the suite mints what it needs through
+the API (a WebDAV credential for the drive tests) and revokes it
+afterwards. No `PYROOL_DRIVE_*` environment is needed - only
+`PYROOL_LIVE=1` and a signed-in session. The details, for reference:
 
-- `PYROOL_DRIVE_CREDENTIAL` - `user:password` (basic) or bearer token.
-  To create one:
+- `PYROOL_DRIVE_CREDENTIAL` - still honored if set (`user:password`
+  basic or bearer token with `PYROOL_DRIVE_AUTH_MODE=token`), but not
+  required. To create one manually:
 
   1. Open the Rool app and select the target machine (the machine the
      tests are pinned to via `PYROOL_TEST_MACHINE` - the credential is
@@ -166,17 +166,19 @@ credential; they need, in addition to `PYROOL_LIVE=1`:
   Note both credentials authenticate only the drive/DAV endpoints; they
   are separate from the OAuth sign-in the API tests use.
 - `PYROOL_DRIVE_AUTH_MODE` - `basic` (default) or `token`
-- `PYROOL_DRIVE_BASE` - *optional* drive endpoint override. When absent,
-  it is derived from the pinned machine id as
-  `https://api.rool.dev/v2/machines/<id>/dav/`. When set, it MUST be the
-  machine-scoped endpoint `https://api.rool.dev/v2/machines/<id>/dav/`:
-  the `/space` tests and the watcher's sync-collection REPORT only work
-  there, not on `*.files.rool.cloud`. The suite asserts that the pinned
-  machine id appears in an explicitly-set base (ids are case-sensitive).
+- `PYROOL_DRIVE_BASE` - *optional* drive endpoint override used by the
+  retained `dav.py` live tests when a manual credential is supplied
+  (ids are case-sensitive).
 
-`PYROOL_TEST_MACHINE` is the single machine pin for all live tests; it
-does double duty as the endpoint derivation source. There are no other
-machine-id variables.
+`PYROOL_TEST_MACHINE` is the single machine pin for all live tests.
+There are no other machine-id variables.
+
+Two transport facts the tests encode (both verified live): API-created
+WebDAV credentials authenticate the EXTERNAL files host only
+(`*.files.rool.cloud`, `/rool-drive` only), and that host does not
+serve sync-collection REPORTs - so the `dav.py` watcher live test
+drives the state machine against the machine-scoped endpoint over the
+OAuth transport instead.
 
 One command line for the whole live suite against one machine:
 
