@@ -130,7 +130,8 @@ class TestRefresh(NodeAuthBase, unittest.IsolatedAsyncioTestCase):
             })
             tokens = await auth.get_tokens()
             self.assertEqual(tokens["accessToken"], "new")
-            stored = json.load(open(self.creds))
+            with open(self.creds) as handle:
+                stored = json.load(handle)
             self.assertEqual(stored["access_token"], "new")
             self.assertEqual(stored["refresh_token"], "r2")
             self.assertGreater(stored["expires_at"], __import__("time").time() * 1000)
