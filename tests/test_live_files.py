@@ -42,6 +42,7 @@ class TestLiveFiles(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
 
     async def _cleanup_structured(self):
+        self.machine.unwatch()
         try:
             await self.machine.collections.remove(self.collection)
         except Exception:
@@ -108,7 +109,13 @@ class TestLiveFiles(unittest.IsolatedAsyncioTestCase):
         await files.delete(path)
 
     async def test_structured_collections_and_objects(self):
+        import asyncio
         machine = self.machine
+        # listObjects reads the tree (TS-faithful), so watch like real users
+        changes = []
+        machine.files.tree.subscribe(changes.append)
+        await machine.files.watch()
+
         schema = {"fields": [
             {"name": "text", "type": {"kind": "string"}}]}
         created = await machine.collections.create(self.collection, schema)
@@ -123,6 +130,15 @@ class TestLiveFiles(unittest.IsolatedAsyncioTestCase):
         obj = await machine.objects.create(
             object_path, {"text": f"needle {self.tag}"})
         self.assertEqual(obj["body"]["text"], f"needle {self.tag}")
+
+        # the tree learns of the object via the incremental sync event
+        for _ in range(175):
+            if any(object_path in c.get("changed", [])
+                   for c in changes if not c.get("reset")):
+                break
+            await asyncio.sleep(0.2)
+        self.assertIsNotNone(machine.files.tree.get(object_path),
+                             "object never reached the watch tree")
 
         fetched = await machine.objects.get(object_path)
         self.assertEqual(fetched["body"]["text"], f"needle {self.tag}")
