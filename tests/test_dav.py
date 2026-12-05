@@ -187,12 +187,18 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
             auth_mode="basic")
 
     async def test_write_read_roundtrip(self):
+        import time
         cfg = await self._credential_cfg()
         try:
-            rel = "pyrool-dav-live/roundtrip.txt"
+            # the external host has no pre-existing folders and dav.py's
+            # write_file does not send Rool-Create-Parents - write at root
+            rel = f"pyrool-dav-live-{int(time.time())}.txt"
             payload = b"pyrool live " + os.urandom(8)
             await files.write_file(cfg, rel, payload)
             self.assertEqual(await files.read_file(cfg, rel), payload)
+            resp = await files.request(cfg, "DELETE", rel)
+            self.assertEqual(resp.status, 204)
+            await resp.release()
         finally:
             await cfg.aclose()
 
@@ -209,7 +215,7 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
                 self.machine.files.href(), "REPORT",
                 body=sync_collection_body(token),
                 extra_headers=headers)
-            return status, body
+            return status, body.decode("utf-8", "replace")
 
         sync = files.SyncedFiles(None, self.machine_id,
                                  request_fn=request_fn)
@@ -226,11 +232,13 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)  # let the cancelled loop settle
 
     async def test_missing_file_maps_to_not_found(self):
+        import time
         cfg = await self._credential_cfg()
         try:
             with self.assertRaises(DriveError) as caught:
                 await files.read_file(
-                    cfg, "pyrool-dav-live/definitely-missing.bin")
+                    cfg, "pyrool-dav-live-missing-"
+                         f"{int(time.time())}.bin")
             self.assertEqual(caught.exception.payload.get("error"),
                              "rool_api_not_found")
         finally:
