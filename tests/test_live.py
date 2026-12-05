@@ -102,7 +102,7 @@ class TestLiveWebdavCredentials(unittest.IsolatedAsyncioTestCase):
 
     async def test_create_roundtrip_revoke(self):
         import time
-        from pyrool.files import DriveConfig, read_file, write_file
+        from pyrool.dav import DriveConfig, read_file, write_file
 
         listed = await self.machine.webdav_credentials_list()
         self.assertIsInstance(listed, list)
