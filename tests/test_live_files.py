@@ -85,8 +85,11 @@ class TestLiveFiles(unittest.IsolatedAsyncioTestCase):
         await files.watch()
         try:
             # the watcher's initial sync must include the file we wrote
+            # (list() is non-recursive like the TS SDK; ask the tree directly)
+            self.assertIsNotNone(files.tree.get(path))
             self.assertIn(path,
-                          [e["path"] for e in files.tree.list()])
+                          [e["path"] for e in
+                           files.tree.list("/rool-drive", recursive=True)])
             await files.write(path, f"payload2 {self.tag}",
                               {"content_type": "text/plain"})
             for _ in range(150):
