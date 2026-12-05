@@ -251,11 +251,7 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
         from pyrool.client import RoolClient
         self.client = RoolClient(get_tokens=self.auth.get_tokens,
                                  app_name="pyrool-live")
-        machine_id = os.environ.get("PYROOL_TEST_MACHINE")
-        if not machine_id:
-            rows = await self.client.list_machines()
-            rows = rows.get("machines", rows) if isinstance(rows, dict) else rows
-            machine_id = rows[0]["id"]
+        machine_id = await resolve_machine_id(self.client)
         machine = self.client.machine(machine_id)
         agent_id = os.environ.get("PYROOL_LIVE_AGENT", "rool")
         conv = machine.agents.conversations(agent_id)

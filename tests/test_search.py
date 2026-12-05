@@ -15,6 +15,11 @@ try:
 except ImportError:
     from fake_server import FakeAPI, client_for
 
+try:
+    from tests._live import live_client, resolve_machine_id
+except ImportError:  # discover -s tests puts tests/ on sys.path
+    from _live import live_client, resolve_machine_id
+
 
 def make_search_test():
     pass
@@ -123,13 +128,9 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
         from pyrool.client import RoolClient
         self.client = RoolClient(get_tokens=auth.get_tokens,
                                  app_name="pyrool tests")
-        machine_id = os.environ.get("PYROOL_TEST_MACHINE")
-        if not machine_id:
-            try:
-                machine_id = (await self.client.list_machines())["machines"][0]["id"]
-            except Exception:
-                machine_id = None
-        if not machine_id:
+        try:
+            machine_id = await resolve_machine_id(self.client)
+        except RuntimeError:
             self.skipTest("no machine available")
         self.machine = self.client.machine(machine_id)
         self.base = f"/v2/machines/{machine_id}/dav"

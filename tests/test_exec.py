@@ -18,6 +18,11 @@ from pyrool import exec as exec_mod
 from pyrool.exec import ExecError, collect_exec, frame, parse_exec_chunks
 from pyrool.machine import RoolMachine
 
+try:
+    from tests._live import live_client, resolve_machine_id
+except ImportError:  # discover -s tests puts tests/ on sys.path
+    from _live import live_client, resolve_machine_id
+
 EXIT_BODY = b'{"exitCode": 0, "stdoutBytes": 5, "stderrBytes": 0, "durationMs": 12}'
 
 
@@ -224,21 +229,8 @@ class TestExecAgainstFakeServer(unittest.IsolatedAsyncioTestCase):
                      "live tests need PYROOL_LIVE=1 plus PYROOL_TEST_MACHINE")
 class TestLive(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        from pyrool import NodeAuth
-        auth = NodeAuth()
-        if not auth.is_authenticated():
-            await auth.login("pyrool tests")
-        from pyrool.client import RoolClient
-        machine_id = os.environ.get("PYROOL_TEST_MACHINE")
-        if not machine_id:
-            client = RoolClient(get_tokens=auth.get_tokens,
-                                app_name="pyrool tests")
-            try:
-                machine_id = (await client.list_machines())["machines"][0]["id"]
-            finally:
-                await client.close()
-        self.client = RoolClient(get_tokens=auth.get_tokens,
-                                 app_name="pyrool tests")
+        self.client = await live_client(self, "pyrool tests")
+        machine_id = await resolve_machine_id(self.client)
         self.machine = RoolMachine(self.client, machine_id)
 
     async def asyncTearDown(self):

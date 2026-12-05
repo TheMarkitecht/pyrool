@@ -14,6 +14,11 @@ import unittest
 
 from pyrool import NodeAuth, RoolClient
 
+try:
+    from tests._live import live_client, resolve_machine_id
+except ImportError:  # discover -s tests puts tests/ on sys.path
+    from _live import live_client, resolve_machine_id
+
 LIVE = os.environ.get("PYROOL_LIVE") == "1"
 
 
@@ -27,6 +32,7 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
             await auth.login("pyrool live tests")
         self.client = RoolClient(get_tokens=auth.get_tokens,
                                  app_name="pyrool-tests")
+        self.machine_id = await resolve_machine_id(self.client)
 
     async def asyncTearDown(self):
         await self.client.close()
@@ -55,15 +61,13 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ids), len(set(ids)))
 
     async def test_machine_get(self):
-        rows = await self._machine_rows()
-        machine_id = os.environ.get("PYROOL_TEST_MACHINE") or rows[0]["id"]
+        machine_id = self.machine_id
         summary = await self.client.machine(machine_id).get()
         self.assertEqual(summary.get("id"), machine_id)
         self.assertIn("name", summary)
 
     async def test_agents_list_includes_rool(self):
-        rows = await self._machine_rows()
-        machine_id = os.environ.get("PYROOL_TEST_MACHINE") or rows[0]["id"]
+        machine_id = self.machine_id
         agents = await self.client.machine(machine_id).agents.list()
         ids = [a["id"] for a in agents]
         self.assertIn("rool", ids)
@@ -84,10 +88,7 @@ class TestLiveWebdavCredentials(unittest.IsolatedAsyncioTestCase):
             await auth.login("pyrool live tests")
         self.client = RoolClient(get_tokens=auth.get_tokens,
                                  app_name="pyrool-tests")
-        machines = await self.client.list_machines()
-        rows = (machines.get("machines", machines)
-                if isinstance(machines, dict) else machines)
-        machine_id = os.environ.get("PYROOL_TEST_MACHINE") or rows[0]["id"]
+        machine_id = await resolve_machine_id(self.client)
         self.machine = self.client.machine(machine_id)
         self.created = None
 

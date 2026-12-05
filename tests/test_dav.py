@@ -15,6 +15,11 @@ import unittest
 from pyrool import dav as files
 from pyrool.dav import DriveConfig, DriveError
 
+try:
+    from tests._live import live_client, resolve_machine_id
+except ImportError:  # discover -s tests puts tests/ on sys.path
+    from _live import live_client, resolve_machine_id
+
 LIVE = os.environ.get("PYROOL_LIVE") == "1"
 
 
@@ -159,12 +164,7 @@ class TestLive(unittest.IsolatedAsyncioTestCase):
             await auth.login("pyrool live tests")
         self.client = RoolClient(get_tokens=auth.get_tokens,
                                  app_name="pyrool-tests")
-        machine_id = os.environ.get("PYROOL_TEST_MACHINE")
-        if not machine_id:
-            machines = await self.client.list_machines()
-            rows = (machines.get("machines", machines)
-                    if isinstance(machines, dict) else machines)
-            machine_id = rows[0]["id"]
+        machine_id = await resolve_machine_id(self.client)
         self.machine = self.client.machine(machine_id)
         self.machine_id = machine_id
         self.cred = None
