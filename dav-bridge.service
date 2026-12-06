@@ -25,11 +25,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/dav-bridge.py --port 8787
+ExecStart=%h/.local/bin/dav-bridge.py --port 8787 --machine <machine-id>
 # Machine id is case-sensitive; omit to use the account's first machine.
-Environment=PYROOL_TEST_MACHINE=MBzzIY
+Environment=
 Restart=on-failure
-RestartSec=5
+RestartSec=15
 # Keep the session and its logs per-user; nothing here needs root.
 NoNewPrivileges=true
 
