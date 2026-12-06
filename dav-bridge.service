@@ -1,0 +1,37 @@
+# Example systemd user unit for the pyrool DAV bridge.
+#
+# Install (user-level, no root needed):
+#   1. Copy dav-bridge.py somewhere stable, e.g. ~/.local/bin/dav-bridge.py
+#      (it must be able to `import pyrool`; run with PYTHONPATH=... or
+#      pip-install pyrool into your user site-packages).
+#   2. Sign in once interactively so the OAuth token file exists:
+#        ~/.local/bin/dav-bridge.py --port 8788   # Ctrl-C after login
+#   3. mkdir -p ~/.config/systemd/user
+#      cp dav-bridge.service ~/.config/systemd/user/
+#      systemctl --user daemon-reload
+#      systemctl --user enable --now dav-bridge
+#   4. Point your WebDAV client at http://127.0.0.1:8787/ (see ExecStart).
+#
+# Note: login requires an interactive browser. For a headless host,
+# sign in once on any machine that shares the credential file
+# (~/.config/rool/credentials-<hash>.json) and copy it across, or run
+# the bridge under your desktop session.
+
+[Unit]
+Description=pyrool DAV bridge (machine-scoped DAV via OAuth)
+Documentation=file://%h/.local/bin/dav-bridge.py
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/dav-bridge.py --port 8787
+# Machine id is case-sensitive; omit to use the account's first machine.
+Environment=PYROOL_TEST_MACHINE=MBzzIY
+Restart=on-failure
+RestartSec=5
+# Keep the session and its logs per-user; nothing here needs root.
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
