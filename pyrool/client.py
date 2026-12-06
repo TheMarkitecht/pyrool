@@ -105,8 +105,8 @@ class RoolClient:
             for key in ("id", "email", "photoUrl", "totalCreditsUsed", "createdAt", "lastActivity")
         }
 
-    async def list_machines(self) -> dict:
-        """Raw response; machines are under the 'machines' key."""
+    async def list_machines(self) -> list[dict]:
+        """Every machine on the account, as a plain list of summaries."""
         return await self.request_json("/v2/machines")
 
     def machine(self, machine_id: str) -> "RoolMachine":

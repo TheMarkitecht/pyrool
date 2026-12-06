@@ -143,10 +143,10 @@ async def make_app(client: RoolClient, machine_id: str,
 
     app = web.Application(client_max_size=1024 * 1024 * 512)
     if mount == "/":
-        app.router.route("*", "/{tail:.*}", handler)
+        app.router.add_route("*", "/{tail:.*}", handler)
     else:
-        app.router.route("*", f"{mount}{{tail:.*}}", handler)
-        app.router.route("*", mount, handler)
+        app.router.add_route("*", f"{mount}{{tail:.*}}", handler)
+        app.router.add_route("*", mount, handler)
     return app
 
 
@@ -174,7 +174,7 @@ async def _main() -> None:
         elif os.environ.get("PYROOL_TEST_MACHINE"):
             machine_id = os.environ["PYROOL_TEST_MACHINE"]
         else:
-            machines = (await client.list_machines())["machines"]
+            machines = await client.list_machines()
             if not machines:
                 sys.exit("dav-bridge: no machines on this account")
             machine_id = machines[0]["id"]
