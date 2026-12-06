@@ -13,18 +13,34 @@ headers managed for you (sign-in, token refresh, 401/421 retry).
 ```
 ./dav-bridge.py                       # machine: --machine, else first on account
 ./dav-bridge.py --machine MBzzIY      # ids are case-sensitive
-./dav-bridge.py --port 8787 --mount /
+./dav-bridge.py --port 8787 --host 127.0.0.1 \
+    --machine <machine-id> \
+    --mount /v2/machines/<machine-id>/dav
 ```
 
-Then point the client at the bridge root — Gigolo: **WebDAV (insecure)**
-at `dav://127.0.0.1:8787/` — and browse `/rool-drive/...` and
-`/space/...` beneath it. Any (or no) username/password is accepted; the
-bridge holds the real credential. Nothing leaves the loopback interface
-between client and bridge; bridge-to-Rool is HTTPS with OAuth.
+The `--mount` prefix in that last line is the tested recipe: serving
+under the same path prefix the remote endpoint itself uses lets
+WebDAV clients that validate the hrefs inside 207 Multi-Status
+responses (Gigolo/GVfs among them) match every response href against
+their request path with no translation — no href rewriting in the
+bridge. Point the client at the full prefix — Gigolo: **WebDAV
+(insecure)** at `dav://127.0.0.1:8787/v2/machines/<machine-id>/dav` —
+and browse `/rool-drive/...` and `/space/...` beneath it. Any (or no)
+username/password is accepted; the bridge holds the real credential.
+Nothing leaves the loopback interface between client and bridge;
+bridge-to-Rool is HTTPS with OAuth.
+
+Serving at the root (`--mount /`) also works and keeps client URLs
+short; hrefs inside 207 bodies then name the remote prefix, so only
+clients that tolerate that (curl, some FUSE drivers) will browse
+reliably.
 
 Behavior notes:
 
-- Path mapping is pure passthrough: everything after the mount root is
+- Path mapping: with the tested recipe, the mount prefix equals the
+  remote endpoint's own prefix, so incoming paths already carry it and
+  are forwarded unchanged; the bridge strips it only to re-attach the
+  same prefix upstream. With `--mount /`, everything after the root is
   appended to the machine-scoped DAV prefix unchanged.
 - MOVE/COPY `Destination` URLs pointing at the bridge are rewritten to
   the remote endpoint before forwarding.

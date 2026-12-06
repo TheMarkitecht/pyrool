@@ -10,12 +10,18 @@
 #      cp dav-bridge.service ~/.config/systemd/user/
 #      systemctl --user daemon-reload
 #      systemctl --user enable --now dav-bridge
-#   4. Point your WebDAV client at http://127.0.0.1:8787/ (see ExecStart).
+#   4. Point your WebDAV client at the full mount prefix, e.g.
+#      dav://127.0.0.1:8787/v2/machines/<machine-id>/dav (see ExecStart).
 #
 # Note: login requires an interactive browser. For a headless host,
 # sign in once on any machine that shares the credential file
 # (~/.config/rool/credentials-<hash>.json) and copy it across, or run
 # the bridge under your desktop session.
+#
+# The --mount value below is the tested recipe: the bridge serves under
+# the same path prefix the remote endpoint uses, so 207 Multi-Status
+# hrefs match the client's request paths and no href rewriting is
+# needed. Clients that validate hrefs (Gigolo/GVfs) require this.
 
 [Unit]
 Description=pyrool DAV bridge (machine-scoped DAV via OAuth)
@@ -25,8 +31,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/dav-bridge.py --port 8787 --machine <machine-id>
+ExecStart=%h/.local/bin/dav-bridge.py --port 8787 --host 127.0.0.1 --machine <machine-id> --mount /v2/machines/<machine-id>/dav
 # Machine id is case-sensitive; omit to use the account's first machine.
+# Client URL: dav://127.0.0.1:8787/v2/machines/<machine-id>/dav
 Environment=
 Restart=on-failure
 RestartSec=15
